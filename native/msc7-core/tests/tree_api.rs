@@ -37,6 +37,21 @@ fn decode_options() -> TreeDecodeOptions {
     }
 }
 
+fn authenticated_inner(inner: &[u8]) -> io::Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    mosaic_msc7_core::encode_authenticated(
+        inner,
+        &mut archive,
+        PASSWORD,
+        AuthenticatedEncodeOptions {
+            kdf_log_n: FAST_KDF_LOG_N,
+            ..AuthenticatedEncodeOptions::default()
+        },
+    )
+    .map_err(io::Error::other)?;
+    Ok(archive)
+}
+
 fn files_under(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut pending = vec![(root.to_path_buf(), PathBuf::new())];
     let mut files = Vec::new();
@@ -70,8 +85,7 @@ fn assert_invalid_input(error: Error) {
 }
 
 #[test]
-fn authenticated_tree_round_trips_unicode_empty_directories_and_deduplication() -> io::Result<()>
-{
+fn authenticated_tree_round_trips_unicode_empty_directories_and_deduplication() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let source = workspace.path().join("source tree 🧩");
     let archive = workspace.path().join("tree.m7a");
@@ -95,7 +109,10 @@ fn authenticated_tree_round_trips_unicode_empty_directories_and_deduplication() 
     assert_eq!(encoded.file_count, 3);
     assert_eq!(encoded.directory_count, 3);
     assert_eq!(encoded.total_file_bytes, (repeated.len() * 2) as u64);
-    assert_eq!(encoded.archive.archive_bytes, inspected.archive.archive_bytes);
+    assert_eq!(
+        encoded.archive.archive_bytes,
+        inspected.archive.archive_bytes
+    );
     assert_eq!(encoded.archive.archive_bytes, decoded.archive.archive_bytes);
     assert_eq!(encoded.manifest_bytes, inspected.manifest_bytes);
     Ok(())
@@ -153,13 +170,17 @@ fn tree_output_must_be_new_and_archive_cannot_be_inside_source() -> io::Result<(
 fn tree_encoder_rejects_links_and_portability_collisions() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let source = workspace.path().join("source");
+    #[cfg(not(windows))]
     let archive = workspace.path().join("tree.m7a");
     fs::create_dir(&source)?;
-    fs::write(source.join("CON.txt"), b"reserved on Windows")?;
-
-    assert!(encode_authenticated_tree(&source, &archive, PASSWORD, encode_options()).is_err());
-    assert!(!archive.exists());
-    fs::remove_file(source.join("CON.txt"))?;
+    #[cfg(not(windows))]
+    for reserved_name in ["CON.txt", "CONIN$.txt", "CONOUT$"] {
+        let reserved = source.join(reserved_name);
+        fs::write(&reserved, b"reserved on Windows")?;
+        assert!(encode_authenticated_tree(&source, &archive, PASSWORD, encode_options()).is_err());
+        assert!(!archive.exists());
+        fs::remove_file(reserved)?;
+    }
 
     #[cfg(unix)]
     {
@@ -187,5 +208,93 @@ fn tree_limits_fail_before_archive_publication() -> io::Result<()> {
     assert!(encode_authenticated_tree(&source, &archive, PASSWORD, options).is_err());
     assert!(!archive.exists());
     assert_eq!(fs::read_dir(workspace.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn authenticated_but_unsafe_manifest_is_rejected_before_extraction() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let archive = workspace.path().join("unsafe.m7a");
+    let destination = workspace.path().join("restored");
+    for path in ["../escaped", "CON.txt", "CONIN$.txt", "C:/escape"] {
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&[1, 0, 0, 0]);
+        manifest.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        manifest.extend_from_slice(&0_u64.to_le_bytes());
+        manifest.extend_from_slice(path.as_bytes());
+        let mut inner = vec![0_u8; 32];
+        inner[..4].copy_from_slice(b"M7T0");
+        inner[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        inner[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        inner[16..24].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
+        inner.extend_from_slice(&manifest);
+        fs::write(&archive, authenticated_inner(&inner)?)?;
+
+        assert!(matches!(
+            decode_authenticated_tree(&archive, &destination, PASSWORD, decode_options()),
+            Err(Error::InvalidFormat(_))
+        ));
+        assert!(!destination.exists());
+        assert!(!workspace.path().join("escaped").exists());
+        assert_eq!(fs::read_dir(workspace.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn authenticated_file_digest_failure_removes_staging_tree() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let archive = workspace.path().join("bad-digest.m7a");
+    let destination = workspace.path().join("restored");
+    let path = b"payload";
+    let content = b"tree payload";
+    let mut manifest = Vec::new();
+    manifest.extend_from_slice(&[2, 0, 0, 0]);
+    manifest.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    manifest.extend_from_slice(&(content.len() as u64).to_le_bytes());
+    manifest.extend_from_slice(path);
+    let mut inner = vec![0_u8; 32];
+    inner[..4].copy_from_slice(b"M7T0");
+    inner[4..6].copy_from_slice(&1_u16.to_le_bytes());
+    inner[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    inner[12..16].copy_from_slice(&1_u32.to_le_bytes());
+    inner[16..24].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
+    inner[24..32].copy_from_slice(&(content.len() as u64).to_le_bytes());
+    inner.extend_from_slice(&manifest);
+    inner.extend_from_slice(content);
+    inner.extend_from_slice(&[0; 32]);
+    fs::write(&archive, authenticated_inner(&inner)?)?;
+
+    assert!(matches!(
+        decode_authenticated_tree(&archive, &destination, PASSWORD, decode_options()),
+        Err(Error::InvalidFormat(_))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(workspace.path())?.count(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn encoder_rejects_casefold_collisions_and_hardlink_archive_aliases() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let source = workspace.path().join("source");
+    let archive = workspace.path().join("tree.m7a");
+    fs::create_dir(&source)?;
+    fs::write(source.join("Readme"), b"one")?;
+    fs::write(source.join("README"), b"two")?;
+    assert!(encode_authenticated_tree(&source, &archive, PASSWORD, encode_options()).is_err());
+    assert!(!archive.exists());
+
+    fs::remove_file(source.join("README"))?;
+    fs::remove_file(source.join("Readme"))?;
+    let payload = source.join("payload");
+    fs::write(&payload, b"must not be replaced")?;
+    fs::hard_link(&payload, &archive)?;
+    assert_invalid_input(
+        encode_authenticated_tree(&source, &archive, PASSWORD, encode_options())
+            .expect_err("archive hardlink must not alias a tree file"),
+    );
+    assert_eq!(fs::read(&payload)?, b"must not be replaced");
     Ok(())
 }

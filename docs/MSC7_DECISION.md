@@ -45,20 +45,17 @@ scope, not a promise that every candidate ships.
 The native laboratory now contains two explicit pre-format identifiers. `M7R0`
 is the working deterministic compression-core envelope. `M7A0` wraps that exact
 stream in bounded scrypt and ChaCha20-Poly1305 records and a mandatory
-authenticated transcript footer. The authenticated native CLI stages file
-output and atomically publishes only after the complete operation succeeds. A
-private CPython 3.11+ ABI3 extension and typed facade expose the same
-transactional regular-file operations through separate Python preview
-commands.
+authenticated transcript footer. The non-stable `M7T0` inner grammar now adds
+a bounded canonical directory/file manifest and per-file digests. The Rust
+tree API and native/Python preview command surfaces stage extraction before
+publishing a new destination only after complete authentication.
 
-This checkpoint validates the streaming composition and a real path-only
-Python delivery boundary; it does not freeze the decision. `M7A0` is
-single-stream only and has no file-tree metadata, stable archive dispatch,
-permanent format fixtures, independent review, or binding scorecard. Its magic
-and algorithm identifiers are
-explicitly non-stable. The eventual MSC7 candidate may retain concepts proved
-here, but receives stable identifiers only after its format and qualification
-work finishes.
+This checkpoint validates streaming composition and usable file/tree delivery
+surfaces; it does not freeze the decision. `M7A0` and `M7T0` have no stable
+archive dispatch, permanent format fixtures, independent review, or binding
+scorecard. Their magic and algorithm identifiers are explicitly non-stable.
+The eventual MSC7 candidate may retain concepts proved here, but receives
+stable identifiers only after its format and qualification work finishes.
 
 ## Compatibility and rollout
 

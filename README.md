@@ -35,9 +35,10 @@ MSC7 archive. The separate [M7A0 authenticated preview](docs/MSC7_AUTH_PREVIEW.m
 now wraps the exact native core stream in bounded scrypt and
 ChaCha20-Poly1305 records with a mandatory authenticated transcript footer and
 transactional file publication. A private CPython 3.11+ ABI3 extension now
-exposes that regular-file slice through explicit Python API and CLI preview
-commands; it still does not enter stable archive dispatch. It is a
-single-stream, non-stable engineering slice with no new benchmark claim. Raw
+exposes both single-file and first-pass directory-tree operations through
+explicit Python API and CLI preview commands; it still does not enter stable
+archive dispatch. `M7T0` is a bounded manifest and per-file-digest stream inside
+`M7A0`, not a frozen format or a new benchmark claim. Raw
 `M7R0` samples are committed in
 `.ecc/benchmarks/msc-v0.41-low-bit-zstd-native-core.json`.
 
@@ -165,27 +166,35 @@ uv run msc readiness --json
 
 ### Native authenticated preview
 
-Installed builds expose the single-regular-file `M7A0` slice through explicit
-preview commands. They are intentionally separate from `msc encode`, `decode`,
-and `inspect`: MSC6 remains the default and `M7A0` is not magic-dispatched as a
-stable format. Set a temporary environment variable and clear it after use:
+Installed builds expose the single-file `M7A0` and directory-tree `M7T0` slices
+through explicit preview commands. They are intentionally separate from the
+normal `msc encode`, `decode`, and `inspect` commands: MSC6 remains the default
+and `M7A0` is not magic-dispatched as a stable format. Set a temporary
+environment variable and clear it after use:
 
 ```console
 $env:MOSAIC_M7A0_PASSWORD = "use-a-long-unique-passphrase"
 uv run msc encode-native-preview input.bin output.m7a --password-env MOSAIC_M7A0_PASSWORD
 uv run msc inspect-native-preview output.m7a --password-env MOSAIC_M7A0_PASSWORD --json
 uv run msc decode-native-preview output.m7a restored.bin --password-env MOSAIC_M7A0_PASSWORD
+uv run msc encode-native-preview-tree project-folder project.m7a --password-env MOSAIC_M7A0_PASSWORD
+uv run msc inspect-native-preview-tree project.m7a --password-env MOSAIC_M7A0_PASSWORD --json
+uv run msc decode-native-preview-tree project.m7a restored-project --password-env MOSAIC_M7A0_PASSWORD
 Remove-Item Env:MOSAIC_M7A0_PASSWORD
 ```
 
 The typed `mosaic_archive.native_preview` module provides the same
 `encode_native_preview_file`, `inspect_native_preview_file`, and
-`decode_native_preview_file` operations. It validates the native identity and
+`decode_native_preview_file` operations plus `encode_native_preview_tree`,
+`inspect_native_preview_tree`, and `decode_native_preview_tree`. The tree calls
+enforce bounded canonical manifests, reject links and portable-name collisions,
+and only publish a new extraction directory after full authentication. The
+facade validates the native identity and
 exact statistics schema, translates native failures into Mosaic exceptions,
 and fails closed if the private extension is unavailable. Long-running Rust
 work releases the Python GIL.
 
-Native developers can exercise the same shared transactional file API through
+Native developers can exercise the transactional file and tree APIs through
 the laboratory binary:
 
 ```console
@@ -193,12 +202,16 @@ $env:MOSAIC_M7A0_PASSWORD = "use-a-long-unique-passphrase"
 cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- encode-auth --password-env MOSAIC_M7A0_PASSWORD input.bin output.m7a
 cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- inspect-auth --password-env MOSAIC_M7A0_PASSWORD output.m7a
 cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- decode-auth --password-env MOSAIC_M7A0_PASSWORD output.m7a restored.bin
+cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- encode-tree-auth --password-env MOSAIC_M7A0_PASSWORD project-folder project.m7a
+cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- inspect-tree-auth --password-env MOSAIC_M7A0_PASSWORD project.m7a
+cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- decode-tree-auth --password-env MOSAIC_M7A0_PASSWORD project.m7a restored-project
 Remove-Item Env:MOSAIC_M7A0_PASSWORD
 ```
 
-Authenticated encode/decode require regular-file paths. The shared Rust file
-API stages and atomically publishes output only after success, rejects aliases,
-and preserves an existing destination on pre-publication failures. The Python
+Authenticated file encode/decode require regular-file paths; tree operations
+require an input directory/archive and a new destination directory. Both APIs
+stage and atomically publish output only after success, reject unsafe paths,
+and preserve existing destinations on pre-publication failures. The Python
 CLI accepts a hidden prompt or `--password-env NAME`; it rejects literal
 password arguments. Inspect fully decodes and authenticates to a sink. The
 native `benchmark-auth` command remains a memory-buffered diagnostic, not

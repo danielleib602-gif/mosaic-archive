@@ -8,6 +8,7 @@
 mod auth_format;
 mod authenticated;
 mod file_api;
+mod tree_api;
 
 pub use auth_format::AUTHENTICATED_MAGIC;
 pub use authenticated::{
@@ -17,6 +18,11 @@ pub use authenticated::{
 };
 pub use file_api::{
     decode_authenticated_file, encode_authenticated_file, inspect_authenticated_file,
+};
+pub use tree_api::{
+    DEFAULT_MAX_TREE_ENTRIES, DEFAULT_MAX_TREE_MANIFEST_BYTES, DEFAULT_MAX_TREE_PATH_BYTES,
+    DEFAULT_MAX_TREE_TOTAL_FILE_BYTES, TreeDecodeOptions, TreeEncodeOptions, TreeStats,
+    decode_authenticated_tree, encode_authenticated_tree, inspect_authenticated_tree,
 };
 
 use std::collections::{HashMap, VecDeque};
