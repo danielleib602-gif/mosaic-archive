@@ -273,6 +273,7 @@ dependencies = [
  "getrandom",
  "lzma-rust2",
  "rayon",
+ "rustix",
  "same-file",
  "scrypt",
  "sha2",

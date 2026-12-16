@@ -250,9 +250,9 @@ enum Lane {
 
 struct GearChunker<R: Read> {
     reader: BufReader<R>,
-    table: [u64; 256],
+    table: &'static [u16; 256],
     chunk: Vec<u8>,
-    fingerprint: u64,
+    fingerprint: u16,
     finished: bool,
 }
 
@@ -261,7 +261,7 @@ impl<R: Read> GearChunker<R> {
         Self {
             reader: BufReader::with_capacity(64 * 1024, reader),
             table: gear_table(),
-            chunk: Vec::with_capacity(MIN_CHUNK_SIZE),
+            chunk: Vec::new(),
             fingerprint: 0,
             finished: false,
         }
@@ -272,54 +272,50 @@ impl<R: Read> GearChunker<R> {
             return Ok(None);
         }
         loop {
-            let mut consumed = 0;
-            let mut boundary = false;
-            {
-                let available = self.reader.fill_buf()?;
-                if available.is_empty() {
-                    self.finished = true;
-                    return if self.chunk.is_empty() {
-                        Ok(None)
-                    } else {
-                        self.fingerprint = 0;
-                        Ok(Some(std::mem::take(&mut self.chunk)))
-                    };
-                }
-                for &byte in available {
-                    self.chunk.push(byte);
-                    consumed += 1;
-                    if self.chunk.len() >= MIN_CHUNK_SIZE {
-                        self.fingerprint = ((self.fingerprint << 1)
-                            ^ self.table[usize::from(byte)])
-                            & (AVG_CHUNK_SIZE as u64 - 1);
-                        if self.fingerprint == 0 || self.chunk.len() == MAX_CHUNK_SIZE {
-                            boundary = true;
-                            break;
-                        }
-                    }
-                }
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                self.finished = true;
+                return Ok((!self.chunk.is_empty()).then(|| std::mem::take(&mut self.chunk)));
             }
+
+            // Gear v1 starts hashing the byte that reaches MIN_CHUNK_SIZE.
+            // Skip only the prefix before it, even when a read splits that prefix.
+            let remaining = MAX_CHUNK_SIZE - self.chunk.len();
+            let span = &available[..available.len().min(remaining)];
+            let skip = (MIN_CHUNK_SIZE - 1)
+                .saturating_sub(self.chunk.len())
+                .min(span.len());
+            let mut fingerprint = self.fingerprint;
+            let boundary = span[skip..].iter().position(|&byte| {
+                fingerprint = (fingerprint << 1) ^ self.table[usize::from(byte)];
+                fingerprint == 0
+            });
+            let consumed = boundary.map_or(span.len(), |index| skip + index + 1);
+            self.chunk.extend_from_slice(&span[..consumed]);
             self.reader.consume(consumed);
-            if boundary {
+            if boundary.is_some() || consumed == remaining {
                 self.fingerprint = 0;
-                return Ok(Some(std::mem::replace(
-                    &mut self.chunk,
-                    Vec::with_capacity(MIN_CHUNK_SIZE),
-                )));
+                return Ok(Some(std::mem::take(&mut self.chunk)));
             }
+            self.fingerprint = fingerprint;
         }
     }
 }
 
-fn gear_table() -> [u64; 256] {
-    std::array::from_fn(|value| {
-        let digest = Sha256::digest([b"Mosaic-Gear-v1/".as_slice(), &[7, value as u8]].concat());
-        u64::from_be_bytes(
-            digest[..8]
-                .try_into()
-                .expect("SHA-256 prefix has eight bytes"),
-        ) & (AVG_CHUNK_SIZE as u64 - 1)
-    })
+fn gear_table() -> &'static [u16; 256] {
+    // Truncating the SHA-256 prefix and each shift to u16 implements the
+    // original Gear mask (AVG_CHUNK_SIZE - 1) without masking every byte.
+    const _: () = assert!(AVG_CHUNK_SIZE == 1 << u16::BITS);
+    static TABLE: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|value| {
+            let digest = Sha256::new()
+                .chain_update(b"Mosaic-Gear-v1/")
+                .chain_update([7, value as u8])
+                .finalize();
+            u16::from_be_bytes([digest[6], digest[7]])
+        })
+    });
+    &TABLE
 }
 
 fn entropy(data: &[u8]) -> f64 {
@@ -1187,6 +1183,72 @@ mod tests {
         assert!(output.is_empty());
         assert_eq!(encoded.original_bytes, 0);
         assert_eq!(decoded.segments, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gear_matches_bytewise_scanner_across_fragmented_reads() -> Result<()> {
+        struct Fragments<'a> {
+            input: &'a [u8],
+            limit: usize,
+        }
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = buf.len().min(self.limit);
+                self.input.read(&mut buf[..count])
+            }
+        }
+
+        let mut input = vec![0; MAX_CHUNK_SIZE];
+        let mut state = 0x4d4f_5341_4943_u64;
+        input.extend((0..2 * MAX_CHUNK_SIZE).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        }));
+
+        // The original scanner advances once per byte starting at the minimum.
+        let table: [u64; 256] = std::array::from_fn(|value| {
+            let digest =
+                Sha256::digest([b"Mosaic-Gear-v1/".as_slice(), &[7, value as u8]].concat());
+            u64::from_be_bytes(digest[..8].try_into().unwrap()) & (AVG_CHUNK_SIZE as u64 - 1)
+        });
+        let mut fingerprint = 0_u64;
+        let mut start = 0;
+        let mut ends = Vec::new();
+        for (index, &byte) in input.iter().enumerate() {
+            let size = index + 1 - start;
+            if size >= MIN_CHUNK_SIZE {
+                fingerprint =
+                    ((fingerprint << 1) ^ table[usize::from(byte)]) & (AVG_CHUNK_SIZE as u64 - 1);
+                if fingerprint == 0 || size == MAX_CHUNK_SIZE {
+                    start = index + 1;
+                    ends.push(start);
+                    fingerprint = 0;
+                }
+            }
+        }
+        if start != input.len() {
+            ends.push(input.len());
+        }
+        assert_eq!(ends[0], MAX_CHUNK_SIZE);
+        assert!(ends.len() > 3);
+        for limit in [1, 53, MIN_CHUNK_SIZE - 1, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE] {
+            let mut chunker = GearChunker::new(Fragments {
+                input: &input,
+                limit,
+            });
+            let mut start = 0;
+            for &end in &ends {
+                let chunk = chunker.next_chunk()?.expect("missing chunk");
+                assert_eq!(chunk.len(), end - start, "limit={limit} start={start}");
+                assert!(chunk == input[start..end], "limit={limit} start={start}");
+                start = end;
+            }
+            assert!(chunker.next_chunk()?.is_none());
+            assert!(chunker.next_chunk()?.is_none());
+        }
         Ok(())
     }
 

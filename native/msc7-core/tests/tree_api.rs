@@ -276,17 +276,63 @@ fn authenticated_file_digest_failure_removes_staging_tree() -> io::Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn tree_cli_encodes_more_entries_than_the_open_file_limit() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let source = workspace.path().join("source");
+    let archive = workspace.path().join("tree.m7a");
+    fs::create_dir(&source)?;
+    let mut directory = source.clone();
+    for _ in 0..72 {
+        fs::write(directory.join("z"), b"payload")?;
+        directory.push("a");
+        fs::create_dir(&directory)?;
+    }
+
+    // Set the limit in a child only. Pass every path as a positional argument.
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "mosaic-low-fd"])
+        .arg(env!("CARGO_BIN_EXE_mosaic-msc7-lab"))
+        .args([
+            "encode-tree-auth",
+            "--password-env",
+            "MOSAIC_TREE_TEST_PASSWORD",
+            "--threads",
+            "1",
+            "--kdf-log-n",
+            "14",
+        ])
+        .env("MOSAIC_TREE_TEST_PASSWORD", "tree preview password")
+        .arg(&source)
+        .arg(&archive)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats = inspect_authenticated_tree(&archive, PASSWORD, decode_options())
+        .expect("the low-descriptor tree must authenticate");
+    assert_eq!(stats.file_count, 72);
+    assert_eq!(stats.directory_count, 72);
+    assert_eq!(stats.total_file_bytes, 72 * 7);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn encoder_rejects_casefold_collisions_and_hardlink_archive_aliases() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let source = workspace.path().join("source");
     let archive = workspace.path().join("tree.m7a");
     fs::create_dir(&source)?;
     fs::write(source.join("Readme"), b"one")?;
-    fs::write(source.join("README"), b"two")?;
-    assert!(encode_authenticated_tree(&source, &archive, PASSWORD, encode_options()).is_err());
-    assert!(!archive.exists());
-
-    fs::remove_file(source.join("README"))?;
+    // Case-insensitive filesystems cannot create this pair.
+    if !source.join("README").try_exists()? {
+        fs::write(source.join("README"), b"two")?;
+        assert!(encode_authenticated_tree(&source, &archive, PASSWORD, encode_options()).is_err());
+        assert!(!archive.exists());
+        fs::remove_file(source.join("README"))?;
+    }
     fs::remove_file(source.join("Readme"))?;
     let payload = source.join("payload");
     fs::write(&payload, b"must not be replaced")?;

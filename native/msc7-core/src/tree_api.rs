@@ -1,9 +1,12 @@
+mod publish;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(not(unix))]
 use same_file::Handle;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
@@ -107,12 +110,74 @@ enum EntryKind {
     File,
 }
 
+// On Unix a same_file::Handle pins a descriptor for its entire lifetime.
+// Record change time as well to notice metadata changes or recycled inodes.
+// Other platforms keep handles alive for the stability of their file IDs.
+#[cfg(unix)]
+#[derive(Eq, PartialEq)]
+struct SourceIdentity {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl SourceIdentity {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    fn same_object(&self, other: &Self) -> bool {
+        self.device == other.device && self.inode == other.inode
+    }
+
+    fn from_path(_path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self::from_metadata(metadata))
+    }
+
+    fn from_file(_file: &File, metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self::from_metadata(metadata))
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Eq, PartialEq)]
+struct SourceIdentity(Handle);
+
+#[cfg(not(unix))]
+impl SourceIdentity {
+    fn same_object(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn from_path(path: &Path, _metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self(Handle::from_path(path)?))
+    }
+
+    fn from_file(file: &File, _metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self(Handle::from_file(file.try_clone()?)?))
+    }
+}
+
+impl SourceIdentity {
+    fn matches_path(&self, path: &Path) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(!metadata.file_type().is_symlink() && *self == Self::from_path(path, &metadata)?)
+    }
+}
+
+#[derive(Eq, PartialEq)]
 struct TreeEntry {
     kind: EntryKind,
     path: String,
     size: u64,
     modified: Option<SystemTime>,
-    identity: Handle,
+    identity: SourceIdentity,
 }
 
 impl TreeEntry {
@@ -207,114 +272,116 @@ fn validate_relative_path(path: &str, max_path_bytes: u32) -> bool {
         && path.nfc().eq(path.chars())
 }
 
-fn push_entry(
-    path: &Path,
-    relative: &str,
-    metadata: Metadata,
-    entries: &mut Vec<TreeEntry>,
-    options: TreeEncodeOptions,
-    total_file_bytes: &mut u64,
-) -> Result<()> {
-    if entries.len() >= options.max_entries as usize
-        || !validate_relative_path(relative, options.max_path_bytes)
-    {
-        return Err(invalid_input(
-            "tree entry count or portable path limit is exceeded",
-        ));
-    }
-    let (kind, size) = if metadata.is_dir() {
-        (EntryKind::Directory, 0)
-    } else if metadata.is_file() {
-        let size = metadata.len();
-        *total_file_bytes = total_file_bytes
-            .checked_add(size)
-            .ok_or(Error::InvalidOptions("tree file-byte total overflows"))?;
-        if *total_file_bytes > options.max_total_file_bytes {
-            return Err(invalid_input("tree total-file-byte limit is exceeded"));
-        }
-        (EntryKind::File, size)
-    } else {
-        return Err(invalid_input(
-            "symbolic links and special tree entries are unsupported",
-        ));
-    };
-    let identity = Handle::from_path(path)?;
-    entries.push(TreeEntry {
-        kind,
-        path: relative.to_owned(),
-        size,
-        modified: metadata_time(&metadata),
-        identity,
-    });
-    Ok(())
+#[derive(PartialEq, Eq)]
+struct TreeSnapshot {
+    root_identity: SourceIdentity,
+    entries: Vec<TreeEntry>,
+    total_file_bytes: u64,
+    manifest_bytes: u64,
+    files: u32,
 }
 
-fn visit_directory(
-    directory: &Path,
-    relative: &str,
-    entries: &mut Vec<TreeEntry>,
-    options: TreeEncodeOptions,
-    total_file_bytes: &mut u64,
-) -> Result<()> {
-    let mut children = Vec::new();
-    for child in fs::read_dir(directory)? {
-        if entries.len().saturating_add(children.len()) >= options.max_entries as usize {
-            return Err(invalid_input("tree entry-count limit is exceeded"));
+impl TreeSnapshot {
+    fn visit_directory(
+        &mut self,
+        directory: &Path,
+        relative: &str,
+        options: TreeEncodeOptions,
+    ) -> Result<()> {
+        for child in fs::read_dir(directory)? {
+            if self.entries.len() >= options.max_entries as usize {
+                return Err(invalid_input("tree entry-count limit is exceeded"));
+            }
+            let child = child?;
+            let name = child
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid_input("tree paths must be valid UTF-8"))?;
+            if !validate_component(&name) {
+                return Err(invalid_input("tree contains a non-portable path component"));
+            }
+            let path = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            if path.len() > options.max_path_bytes as usize {
+                return Err(invalid_input("tree path-byte limit is exceeded"));
+            }
+            self.manifest_bytes = self
+                .manifest_bytes
+                .checked_add(MANIFEST_ENTRY_SIZE as u64 + path.len() as u64)
+                .ok_or(Error::InvalidOptions("tree manifest size overflows"))?;
+            if self.manifest_bytes > options.max_manifest_bytes {
+                return Err(invalid_input("tree manifest-byte limit is exceeded"));
+            }
+            let child_path = child.path();
+            let metadata = fs::symlink_metadata(&child_path)?;
+            let (kind, size) = if metadata.is_dir() {
+                (EntryKind::Directory, 0)
+            } else if metadata.is_file() {
+                let size = metadata.len();
+                self.total_file_bytes = self
+                    .total_file_bytes
+                    .checked_add(size)
+                    .ok_or(Error::InvalidOptions("tree file-byte total overflows"))?;
+                if self.total_file_bytes > options.max_total_file_bytes {
+                    return Err(invalid_input("tree total-file-byte limit is exceeded"));
+                }
+                self.files += 1;
+                (EntryKind::File, size)
+            } else {
+                return Err(invalid_input(
+                    "symbolic links and special tree entries are unsupported",
+                ));
+            };
+            self.entries.push(TreeEntry {
+                kind,
+                path,
+                size,
+                modified: metadata_time(&metadata),
+                identity: SourceIdentity::from_path(&child_path, &metadata)?,
+            });
         }
-        children.push(child?);
+        Ok(())
     }
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
-        let name = child
-            .file_name()
-            .into_string()
-            .map_err(|_| invalid_input("tree paths must be valid UTF-8"))?;
-        if !validate_component(&name) {
-            return Err(invalid_input("tree contains a non-portable path component"));
-        }
-        let child_path = child.path();
-        let metadata = fs::symlink_metadata(&child_path)?;
-        let child_relative = if relative.is_empty() {
-            name
-        } else {
-            format!("{relative}/{name}")
-        };
-        push_entry(
-            &child_path,
-            &child_relative,
-            metadata.clone(),
-            entries,
-            options,
-            total_file_bytes,
-        )?;
-        if metadata.is_dir() {
-            visit_directory(
-                &child_path,
-                &child_relative,
-                entries,
-                options,
-                total_file_bytes,
-            )?;
-        }
-    }
-    Ok(())
 }
 
-fn scan_tree(root: &Path, options: TreeEncodeOptions) -> Result<(Vec<TreeEntry>, u64)> {
+fn scan_tree(root: &Path, options: TreeEncodeOptions) -> Result<TreeSnapshot> {
     validate_limits(
         options.max_entries,
         options.max_manifest_bytes,
         options.max_path_bytes,
     )?;
-    let root_metadata = fs::symlink_metadata(root)?;
-    require_directory(root, &root_metadata)?;
-    let root = fs::canonicalize(root)?;
-    let mut entries = Vec::new();
-    let mut total_file_bytes = 0_u64;
-    visit_directory(&root, "", &mut entries, options, &mut total_file_bytes)?;
-    entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    validate_entry_set(&entries, options.max_path_bytes)?;
-    Ok((entries, total_file_bytes))
+    let metadata = fs::symlink_metadata(root)?;
+    require_directory(root, &metadata)?;
+    let mut snapshot = TreeSnapshot {
+        root_identity: SourceIdentity::from_path(root, &metadata)?,
+        entries: Vec::new(),
+        total_file_bytes: 0,
+        manifest_bytes: 0,
+        files: 0,
+    };
+    // Use the entry table as a queue. End each read_dir before opening
+    // the next directory so even deep trees use one iterator at a time.
+    snapshot.visit_directory(root, "", options)?;
+    let mut index = 0;
+    while let Some(entry) = snapshot.entries.get(index) {
+        if entry.kind == EntryKind::Directory {
+            let directory = entry.absolute_path(root);
+            if !entry.identity.matches_path(&directory)? {
+                return Err(invalid_input("tree directory changed during the scan"));
+            }
+            let relative = entry.path.clone();
+            snapshot.visit_directory(&directory, &relative, options)?;
+        }
+        index += 1;
+    }
+    snapshot
+        .entries
+        .sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    validate_entry_set(&snapshot.entries, options.max_path_bytes)?;
+    Ok(snapshot)
 }
 
 fn validate_entry_set(entries: &[TreeEntry], max_path_bytes: u32) -> Result<()> {
@@ -363,75 +430,46 @@ fn checked_tree_stream_size(manifest_bytes: u64, files: u32, file_bytes: u64) ->
         ))
 }
 
-fn make_manifest(
-    entries: &[TreeEntry],
-    total_file_bytes: u64,
-    options: TreeEncodeOptions,
-) -> Result<(Vec<u8>, Vec<u8>, u32)> {
-    if entries.len() > u32::MAX as usize {
-        return Err(invalid_input("tree entry count exceeds the format limit"));
-    }
-    let mut manifest = Vec::new();
-    let mut files = 0_u32;
-    for entry in entries {
-        let path = entry.path.as_bytes();
-        let path_len = u32::try_from(path.len())
-            .map_err(|_| invalid_input("tree path length exceeds the format limit"))?;
-        let next = manifest
-            .len()
-            .checked_add(MANIFEST_ENTRY_SIZE)
-            .and_then(|size| size.checked_add(path.len()))
-            .ok_or(Error::InvalidOptions("tree manifest size overflows"))?;
-        if next as u64 > options.max_manifest_bytes {
-            return Err(invalid_input("tree manifest-byte limit is exceeded"));
-        }
-        manifest.try_reserve(next - manifest.len()).map_err(|_| {
-            Error::Io(io::Error::other(
-                "unable to reserve bounded tree manifest memory",
-            ))
-        })?;
-        manifest.push(match entry.kind {
-            EntryKind::Directory => DIRECTORY_KIND,
-            EntryKind::File => {
-                files += 1;
-                FILE_KIND
-            }
-        });
-        manifest.extend_from_slice(&[0, 0, 0]);
-        manifest.extend_from_slice(&path_len.to_le_bytes());
-        manifest.extend_from_slice(&entry.size.to_le_bytes());
-        manifest.extend_from_slice(path);
-    }
-    if files as usize
-        + entries
-            .iter()
-            .filter(|entry| entry.kind == EntryKind::Directory)
-            .count()
-        != entries.len()
-    {
-        return Err(Error::Codec("tree entry count is inconsistent"));
-    }
-    let mut header = vec![0_u8; TREE_HEADER_SIZE];
-    header[..4].copy_from_slice(&TREE_MAGIC);
-    header[4..6].copy_from_slice(&TREE_VERSION.to_le_bytes());
-    header[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    header[12..16].copy_from_slice(&files.to_le_bytes());
-    header[16..24].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
-    header[24..32].copy_from_slice(&total_file_bytes.to_le_bytes());
-    let mut prefix = header;
-    prefix.try_reserve(manifest.len()).map_err(|_| {
-        Error::Io(io::Error::other(
-            "unable to reserve bounded tree stream prefix",
-        ))
-    })?;
-    prefix.extend_from_slice(&manifest);
-    let total_stream = checked_tree_stream_size(manifest.len() as u64, files, total_file_bytes)?;
+fn make_manifest(snapshot: &TreeSnapshot, options: TreeEncodeOptions) -> Result<Vec<u8>> {
+    let total_stream = checked_tree_stream_size(
+        snapshot.manifest_bytes,
+        snapshot.files,
+        snapshot.total_file_bytes,
+    )?;
     if total_stream > options.authenticated.core.max_input_bytes {
         return Err(invalid_input(
             "tree stream exceeds the compression input-byte limit",
         ));
     }
-    Ok((prefix, manifest, files))
+    let prefix_bytes = usize::try_from(snapshot.manifest_bytes)
+        .ok()
+        .and_then(|size| size.checked_add(TREE_HEADER_SIZE))
+        .ok_or(Error::InvalidOptions("tree manifest size overflows"))?;
+    let mut prefix = Vec::new();
+    prefix.try_reserve_exact(prefix_bytes).map_err(|_| {
+        Error::Io(io::Error::other(
+            "unable to reserve bounded tree stream prefix",
+        ))
+    })?;
+    prefix.resize(TREE_HEADER_SIZE, 0);
+    prefix[..4].copy_from_slice(&TREE_MAGIC);
+    prefix[4..6].copy_from_slice(&TREE_VERSION.to_le_bytes());
+    prefix[8..12].copy_from_slice(&(snapshot.entries.len() as u32).to_le_bytes());
+    prefix[12..16].copy_from_slice(&snapshot.files.to_le_bytes());
+    prefix[16..24].copy_from_slice(&snapshot.manifest_bytes.to_le_bytes());
+    prefix[24..32].copy_from_slice(&snapshot.total_file_bytes.to_le_bytes());
+    for entry in &snapshot.entries {
+        let kind = match entry.kind {
+            EntryKind::Directory => DIRECTORY_KIND,
+            EntryKind::File => FILE_KIND,
+        };
+        prefix.extend_from_slice(&[kind, 0, 0, 0]);
+        prefix.extend_from_slice(&(entry.path.len() as u32).to_le_bytes());
+        prefix.extend_from_slice(&entry.size.to_le_bytes());
+        prefix.extend_from_slice(entry.path.as_bytes());
+    }
+    debug_assert_eq!(prefix.len(), prefix_bytes);
+    Ok(prefix)
 }
 
 fn canonical_output_path(output: &Path, root: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -492,25 +530,14 @@ fn reject_archive_alias(path: &Path, entries: &[TreeEntry]) -> Result<()> {
         ));
     }
     let output = OpenOptions::new().read(true).open(path)?;
-    let output_identity = Handle::from_file(output)?;
+    let output_identity = SourceIdentity::from_file(&output, &output.metadata()?)?;
     if entries
         .iter()
-        .any(|entry| entry.identity == output_identity)
+        .any(|entry| entry.identity.same_object(&output_identity))
     {
         return Err(invalid_input("tree archive output aliases a source file"));
     }
     Ok(())
-}
-
-fn snapshots_match(before: &[TreeEntry], after: &[TreeEntry]) -> bool {
-    before.len() == after.len()
-        && before.iter().zip(after).all(|(before, after)| {
-            before.kind == after.kind
-                && before.path == after.path
-                && before.size == after.size
-                && before.modified == after.modified
-                && before.identity == after.identity
-        })
 }
 
 struct ActiveInputFile {
@@ -552,14 +579,7 @@ impl<'a> TreeReader<'a> {
             return Err(invalid_data("tree source changed after its metadata scan"));
         }
         let file = File::open(&path)?;
-        if !file.metadata()?.is_file()
-            || Handle::from_file(file.try_clone()?)? != entry.identity
-            || Handle::from_path(&path)? != entry.identity
-        {
-            return Err(invalid_data(
-                "tree source file identity changed during encoding",
-            ));
-        }
+        self.verify_current(entry, &file)?;
         Ok(file)
     }
 
@@ -569,8 +589,8 @@ impl<'a> TreeReader<'a> {
         if !metadata.is_file()
             || metadata.len() != entry.size
             || metadata_time(&metadata) != entry.modified
-            || Handle::from_file(file.try_clone()?)? != entry.identity
-            || Handle::from_path(&path)? != entry.identity
+            || SourceIdentity::from_file(file, &metadata)? != entry.identity
+            || !entry.identity.matches_path(&path)?
         {
             return Err(invalid_data(
                 "tree source file changed while it was encoded",
@@ -657,7 +677,9 @@ impl Read for TreeReader<'_> {
 /// authentication remains non-stable preview framing. Symlinks, special files,
 /// non-NFC paths, Windows-reserved names, and portable case-fold collisions are
 /// rejected. The source is metadata-scanned before and after its single content
-/// pass; output is published only when both snapshots agree.
+/// pass. Output is published only when both snapshots agree. On Unix, entry
+/// snapshots track device, inode, and change time without pinning descriptors.
+/// Use a quiescent source or a filesystem snapshot for concurrent writers.
 pub fn encode_authenticated_tree(
     source: &Path,
     output: &Path,
@@ -667,15 +689,15 @@ pub fn encode_authenticated_tree(
     let root = fs::canonicalize(source)?;
     let root_metadata = fs::symlink_metadata(source)?;
     require_directory(source, &root_metadata)?;
-    let (entries, total_file_bytes) = scan_tree(&root, options)?;
+    let snapshot = scan_tree(&root, options)?;
     let (parent, archive_path) = canonical_output_path(output, &root)?;
-    reject_archive_alias(&archive_path, &entries)?;
-    let (prefix, manifest, files) = make_manifest(&entries, total_file_bytes, options)?;
+    reject_archive_alias(&archive_path, &snapshot.entries)?;
+    let prefix = make_manifest(&snapshot, options)?;
     let mut temporary = NamedTempFile::new_in(&parent)?;
     let archive = {
         let mut writer = io::BufWriter::new(temporary.as_file_mut());
         let archive = encode_authenticated(
-            TreeReader::new(&root, &entries, prefix),
+            TreeReader::new(&root, &snapshot.entries, prefix),
             &mut writer,
             password,
             options.authenticated,
@@ -684,27 +706,22 @@ pub fn encode_authenticated_tree(
         archive
     };
     temporary.as_file().sync_all()?;
-    let (after, after_total) = scan_tree(&root, options)?;
-    if after_total != total_file_bytes || !snapshots_match(&entries, &after) {
+    if snapshot != scan_tree(&root, options)? {
         return Err(invalid_input(
             "tree source topology or metadata changed during encoding",
         ));
     }
-    reject_archive_alias(&archive_path, &entries)?;
+    reject_archive_alias(&archive_path, &snapshot.entries)?;
     temporary
         .persist(&archive_path)
         .map_err(|error| Error::Io(error.error))?;
     sync_parent(&parent)?;
-    let directory_count = entries
-        .iter()
-        .filter(|entry| entry.kind == EntryKind::Directory)
-        .count() as u32;
     Ok(TreeStats {
         archive,
-        file_count: files,
-        directory_count,
-        total_file_bytes,
-        manifest_bytes: manifest.len() as u64,
+        file_count: snapshot.files,
+        directory_count: snapshot.entries.len() as u32 - snapshot.files,
+        total_file_bytes: snapshot.total_file_bytes,
+        manifest_bytes: snapshot.manifest_bytes,
     })
 }
 
@@ -1176,7 +1193,7 @@ pub fn decode_authenticated_tree(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    fs::rename(stage.path(), &destination)?;
+    publish::directory(stage, &destination)?;
     sync_parent(
         destination
             .parent()
@@ -1203,4 +1220,61 @@ pub fn inspect_authenticated_tree(
     .map_err(normalize_tree_decode_error)?;
     sink.finish()?;
     sink.stats(archive)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_honors_exact_manifest_budget_before_serialization() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("d"))?;
+        fs::write(root.path().join("d/x"), b"abc")?;
+        let options = TreeEncodeOptions {
+            max_manifest_bytes: 2 * MANIFEST_ENTRY_SIZE as u64 + 4,
+            ..TreeEncodeOptions::default()
+        };
+        let snapshot = scan_tree(root.path(), options)?;
+        let bytes = make_manifest(&snapshot, options)?;
+        assert_eq!(snapshot.manifest_bytes, options.max_manifest_bytes);
+        assert_eq!(
+            bytes.len(),
+            TREE_HEADER_SIZE + options.max_manifest_bytes as usize
+        );
+        let too_small = TreeEncodeOptions {
+            max_manifest_bytes: options.max_manifest_bytes - 1,
+            ..options
+        };
+        assert!(
+            matches!(scan_tree(root.path(), too_small), Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reader_rejects_replaced_file_with_matching_length_and_mtime() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("entry");
+        let replacement = root.path().join("replacement");
+        fs::write(&path, b"abc")?;
+        let snapshot = scan_tree(root.path(), TreeEncodeOptions::default())?;
+        let original = &snapshot.entries[0];
+        fs::write(&replacement, b"xyz")?;
+        File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(fs::metadata(&path)?.modified()?)?;
+        fs::rename(&path, root.path().join("old"))?;
+        fs::rename(&replacement, &path)?;
+        let metadata = fs::metadata(&path)?;
+        assert_eq!(metadata_time(&metadata), original.modified);
+        assert_eq!(metadata.len(), original.size);
+        let reader = TreeReader::new(root.path(), &snapshot.entries, Vec::new());
+        assert_eq!(
+            reader.open_current(original).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
 }
