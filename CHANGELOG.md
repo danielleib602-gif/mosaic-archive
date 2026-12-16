@@ -6,6 +6,17 @@ is preserved.
 
 ## [Unreleased]
 
+### Added
+
+- Added the non-stable `M7T0` tree stream inside the authenticated `M7A0`
+  preview. The bounded canonical manifest records portable UTF-8 paths and
+  explicit directories; file bytes stream once with per-file SHA-256 digests.
+  Rust APIs, native CLI commands, the ABI3 extension, typed Python facade, and
+  separate Python CLI commands now encode, inspect, and safely extract trees.
+  Symlinks, special files, unsafe paths, collisions, limit violations, and
+  authenticated digest failures fail closed. Extraction is staged in a new
+  sibling directory and is not stable MSC7 compatibility surface.
+
 ### Security
 
 - Added the explicitly non-stable native `M7A0` authenticated preview around

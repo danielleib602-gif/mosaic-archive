@@ -47,6 +47,109 @@ class _Stats:
 
 
 class NativePreviewCliTests(unittest.TestCase):
+    def test_encode_tree_preview_uses_environment_password_and_forwards_limits(self) -> None:
+        stats = _Stats(hash_verified=False)
+        with (
+            patch.dict(cli.os.environ, {"MOSAIC_PASSWORD": "päss🔐"}),
+            patch("mosaic_archive.cli.getpass.getpass") as prompt,
+            patch(
+                "mosaic_archive.cli.encode_native_preview_tree",
+                return_value=stats,
+                create=True,
+            ) as encode,
+            patch("mosaic_archive.cli._print_result") as print_result,
+        ):
+            return_code = _contained_main(
+                [
+                    "encode-native-preview-tree",
+                    "project",
+                    "project.m7a",
+                    "--password-env",
+                    "MOSAIC_PASSWORD",
+                    "--threads",
+                    "4",
+                    "--kdf-log-n",
+                    "14",
+                    "--max-entries",
+                    "12",
+                    "--max-manifest-bytes",
+                    "1234",
+                    "--max-path-bytes",
+                    "256",
+                    "--max-total-file-bytes",
+                    "4096",
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(return_code, 0)
+        prompt.assert_not_called()
+        encode.assert_called_once_with(
+            Path("project"),
+            Path("project.m7a"),
+            "päss🔐",
+            threads=4,
+            kdf_log_n=14,
+            max_input_bytes=8 * 1024**3,
+            max_entries=12,
+            max_manifest_bytes=1234,
+            max_path_bytes=256,
+            max_total_file_bytes=4096,
+        )
+        print_result.assert_called_once_with("encode-native-preview-tree", stats, True)
+
+    def test_tree_preview_decode_and_inspect_forward_tree_limits(self) -> None:
+        stats = _Stats()
+        with (
+            patch.dict(cli.os.environ, {"MOSAIC_PASSWORD": "secret"}),
+            patch(
+                "mosaic_archive.cli.decode_native_preview_tree",
+                return_value=stats,
+                create=True,
+            ) as decode,
+            patch(
+                "mosaic_archive.cli.inspect_native_preview_tree",
+                return_value=stats,
+                create=True,
+            ) as inspect,
+            patch("mosaic_archive.cli._print_result"),
+        ):
+            self.assertEqual(
+                _contained_main(
+                    [
+                        "decode-native-preview-tree",
+                        "tree.m7a",
+                        "restored",
+                        "--password-env",
+                        "MOSAIC_PASSWORD",
+                        "--max-entries",
+                        "19",
+                        "--max-total-file-bytes",
+                        "4096",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                _contained_main(
+                    [
+                        "inspect-native-preview-tree",
+                        "tree.m7a",
+                        "--password-env",
+                        "MOSAIC_PASSWORD",
+                        "--max-path-bytes",
+                        "128",
+                    ]
+                ),
+                0,
+            )
+
+        self.assertEqual(decode.call_args.args[:2], (Path("tree.m7a"), Path("restored")))
+        self.assertEqual(decode.call_args.kwargs["max_entries"], 19)
+        self.assertEqual(decode.call_args.kwargs["max_total_file_bytes"], 4096)
+        self.assertEqual(inspect.call_args.args, (Path("tree.m7a"), "secret"))
+        self.assertEqual(inspect.call_args.kwargs["max_path_bytes"], 128)
+
     def test_encode_native_preview_uses_only_named_environment_password(self) -> None:
         stats = _Stats(hash_verified=False)
         with (

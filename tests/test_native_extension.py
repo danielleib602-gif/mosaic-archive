@@ -12,8 +12,11 @@ from tempfile import TemporaryDirectory
 from mosaic_archive.exceptions import ArchiveFormatError, AuthenticationError
 from mosaic_archive.native_preview import (
     decode_native_preview_file,
+    decode_native_preview_tree,
     encode_native_preview_file,
+    encode_native_preview_tree,
     inspect_native_preview_file,
+    inspect_native_preview_tree,
 )
 
 try:
@@ -65,7 +68,7 @@ class NativeExtensionIntegrationTests(unittest.TestCase):
             inspected = inspect_native_preview_file(archive, "päss🔐")
             decoded = decode_native_preview_file(archive, restored, "päss🔐".encode())
 
-            self.assertEqual(_native.BINDING_API_VERSION, 1)
+            self.assertEqual(_native.BINDING_API_VERSION, 2)
             self.assertEqual(restored.read_bytes(), payload)
             self.assertFalse(encoded.hash_verified)
             self.assertTrue(inspected.hash_verified)
@@ -99,6 +102,34 @@ class NativeExtensionIntegrationTests(unittest.TestCase):
             with self.assertRaises(ArchiveFormatError):
                 decode_native_preview_file(archive, protected, "correct")
             self.assertEqual(protected.read_bytes(), b"must survive")
+
+    def test_authenticated_unicode_tree_round_trip_and_inspection(self) -> None:
+        with TemporaryDirectory(prefix="mosaic-native-tree-") as raw_directory:
+            directory = Path(raw_directory)
+            source = directory / "資料-🧩"
+            archive = directory / "tree.m7a"
+            restored = directory / "恢复"
+            (source / "nested" / "empty").mkdir(parents=True)
+            payload = b"duplicate tree content\x00" * 4096
+            (source / "nested" / "one.bin").write_bytes(payload)
+            (source / "two.bin").write_bytes(payload)
+
+            encoded = encode_native_preview_tree(source, archive, "tree password", kdf_log_n=14)
+            inspected = inspect_native_preview_tree(archive, "tree password")
+            decoded = decode_native_preview_tree(archive, restored, "tree password")
+
+            self.assertEqual(_native.BINDING_API_VERSION, 2)
+            self.assertEqual((restored / "nested" / "one.bin").read_bytes(), payload)
+            self.assertEqual((restored / "two.bin").read_bytes(), payload)
+            self.assertTrue((restored / "nested" / "empty").is_dir())
+            self.assertEqual(encoded.archive_kind, "tree")
+            self.assertEqual(encoded.tree_format, "M7T0")
+            self.assertEqual(encoded.file_count, 2)
+            self.assertEqual(encoded.directory_count, 2)
+            self.assertEqual(encoded.original_size, len(payload) * 2)
+            self.assertFalse(encoded.hash_verified)
+            self.assertTrue(inspected.hash_verified)
+            self.assertEqual(inspected, decoded)
 
     def test_io_errors_preserve_python_exception_identity(self) -> None:
         with TemporaryDirectory(prefix="mosaic-native-extension-") as raw_directory:

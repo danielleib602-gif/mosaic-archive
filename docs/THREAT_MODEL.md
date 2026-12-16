@@ -96,14 +96,17 @@ reports an error even though the complete destination may already be visible;
 its crash durability is then uncertain. Only failures before publication are
 guaranteed to preserve the prior destination.
 
-`M7A0` is currently single-stream only. Its Python ABI3 facade accepts only
-regular-file paths and deliberately stays outside normal format dispatch. It
-has no file-tree path/metadata surface, stable magic or codec IDs, permanent
-fixture, competitive evidence, independent audit, or release claim. The
-binding zeroizes its Rust-owned password copy and releases the GIL, but it
-cannot erase caller-owned Python `str` or `bytes` objects. A missing or stale
-native backend must fail closed; no decoder may fall back to an unauthenticated
-format after seeing `M7A0`.
+`M7A0` now carries either a generic stream or a non-stable `M7T0` tree stream.
+Its Python ABI3 facade accepts regular-file paths and directory trees, but
+deliberately stays outside normal format dispatch. `M7T0` validates a bounded
+canonical manifest, per-file digests, and a private staging directory; it is
+not a stable magic or codec-ID commitment, permanent fixture, competitive
+result, independent audit, or release claim. This preview does not claim a
+kernel-level no-replace directory publication primitive on all platforms, so
+concurrent publishers need coordination. The binding zeroizes its Rust-owned
+password copy and releases the GIL, but it cannot erase caller-owned Python
+`str` or `bytes` objects. A missing or stale native backend must fail closed;
+no decoder may fall back to an unauthenticated format after seeing `M7A0`.
 
 ## Paths, parser, and resource limits
 

@@ -23,14 +23,17 @@
 - The opt-in `--format solid` path writes the experimental MSR2 container with
   bounded authenticated frames, compact encrypted metadata, solid compression
   lanes, Gear content-defined chunking, and cross-file deduplication.
-- The native laboratory now has an explicit authenticated single-stream
-  vertical slice. `M7A0` wraps the exact `M7R0` core stream in bounded scrypt
-  and ChaCha20-Poly1305 records and a mandatory transcript footer. A shared
-  Rust regular-file API provides alias-safe sibling temporary output and
-  atomic publication. The laboratory CLI and a private CPython 3.11+ ABI3
-  extension both use that boundary; the typed Python facade and its three
-  explicit preview commands stay outside stable archive dispatch. This is a
-  non-stable preview, not an MSC7 fixture.
+- The native laboratory now has an authenticated file-tree vertical slice.
+  `M7A0` wraps the exact `M7R0` core stream in bounded scrypt and
+  ChaCha20-Poly1305 records and a mandatory transcript footer; the new `M7T0`
+  inner stream adds a bounded canonical manifest, explicit empty directories,
+  streamed file data, and per-file SHA-256 checks. The Rust API, native CLI,
+  private CPython ABI3 binding, typed facade, and explicit Python preview
+  commands all support tree encode/inspect/decode while staying outside stable
+  archive dispatch. Links, special files, unsafe/non-portable paths and
+  collisions fail closed; extraction stages into a new sibling directory and
+  publishes only after authentication and digest verification. This is still
+  a non-stable preview, not a frozen MSC7 format or fixture.
 - The current CI configuration gives the Rust workspace pinned-toolchain
   format, strict Clippy, tests, and release-build checks, plus a dedicated
   Linux/Windows/macOS ABI3 wheel matrix. Each wheel is installed into a clean
@@ -258,11 +261,11 @@ an attested prerelease candidate before external review begins.
   security audit. Do not present it as a replacement for a reviewed archival or
   cryptographic product.
 - MSR2 is opt-in. MSC6 remains the default writer and a frozen compatibility
-  commitment. `M7R0` exercises the proposed compression pipeline and `M7A0`
-  proves an authenticated single-stream composition, but neither is an MSC7
-  archive or compatibility fixture. MSC7 cannot become the default until its
-  file/tree format, Python surface, fixtures, security work, and competitive
-  gate pass.
+  commitment. `M7R0` exercises the proposed compression pipeline; `M7A0`/`M7T0`
+  prove an authenticated non-stable tree composition, but neither is a frozen
+  MSC7 archive or compatibility fixture. MSC7 cannot become the default until
+  its stable file/tree format, permanent fixtures, cross-platform security
+  work, independent review, and competitive gate pass.
 - The GitHub workflow publishes native executables, checksums, and provenance.
   PyPI publication is not configured.
 - On 2026-07-03, GitHub refused to start private-repository jobs because of an
@@ -282,18 +285,18 @@ an attested prerelease candidate before external review begins.
 
 ## Verification snapshot
 
-The current tree collects 603 Python unit/integration tests. Local Windows runs
-pass 533 and skip 70 Linux-capability-specific cases. The last protected-main
+The current tree collects 609 Python unit/integration tests. The local Windows
+run passes 539 and skips 70 Linux-capability-specific cases. The last protected-main
 Linux snapshot passed 557 and skipped 3; hosted PR CI remains the authority for
 the next Linux count. CI measures statement and branch
 coverage across every package module on Linux, where the cgroup-v2 and sealed-
 memfd paths execute. The last protected-main result is 84.79% against a required
 80%, with no package module omitted. A Windows-only coverage run is
 intentionally not the release gate because those Linux-kernel paths cannot
-execute there. The portable Rust workspace now executes 46 compression-core,
-authenticated-envelope, file-API, and laboratory-CLI tests plus 7 binding-
-supervisor tests; all 53 pass locally on Windows. The installed-extension suite
-separately exercises the PyO3 ABI. Linux retains its
+execute there. The portable Rust workspace now executes 54 compression-core,
+authenticated-envelope, file/tree API, and laboratory-CLI tests plus 7 binding-
+supervisor tests; all 61 pass locally on Windows. The installed-extension suite
+separately exercises the PyO3 ABI, including tree round trips. Linux retains its
 additional opt-in real-cgroup paths. The configured macOS native-core job and hosted Linux CI
 remain authoritative for those platforms.
 Ruff, strict mypy, Bandit, dependency audit, bytecode
@@ -336,10 +339,11 @@ bundle, and GitHub attestation have been verified as documented in
    specified in `docs/NATIVE_LAUNCHER_DESIGN.md`;
 2. acquire and externally approve all six immutable public corpus bundles,
    finish aggregate member manifests/recipes, and commit the real lock;
-3. extend the authenticated path-only `M7A0` vertical slice into the additive
-   MSC7 file/tree format, including an encrypted canonical manifest,
-   identity-bound traversal, safe extraction, atomic directory publication,
-   frozen qualified codec identifiers, and permanent fixtures;
+3. turn the initial `M7A0`/`M7T0` tree preview into the additive MSC7 candidate:
+   independently review and freeze the wire grammar, strengthen cross-platform
+   source/destination race handling, add permanent and cross-language fixtures,
+   qualify stable codec identifiers, and preserve the current format as
+   explicitly non-stable until those gates pass;
 4. run all 48 contract cases, publish all 2,640 content-addressed raw records,
    and add schema-v4 tag binding only after the candidate actually passes;
 5. freeze and publish a new exact-commit attested candidate after the current

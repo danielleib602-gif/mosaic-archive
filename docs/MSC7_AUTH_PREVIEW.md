@@ -7,9 +7,9 @@ transcript footer.
 
 `M7A0` is deliberately not the stable `MSC7` format. Its identifiers and layout
 may change, it is not a compatibility fixture, and it is not eligible for a
-Competitive Contract result. It currently handles one byte stream or regular
-file, not a Mosaic file tree. MSC6 remains the default writer and the only
-frozen current writer contract.
+Competitive Contract result. It handles one byte stream, regular file, or the
+new non-stable `M7T0` file-tree stream. MSC6 remains the default writer and the
+only frozen current writer contract.
 
 ## Construction
 
@@ -66,6 +66,45 @@ bytes. It also requires the authenticated footer, agreement between footer and
 inner statistics, and physical end-of-file before accepting the archive;
 truncation, reordering, duplication, trailing bytes, inconsistent totals, and
 digest or transcript changes fail closed.
+
+## Non-stable tree stream (`M7T0`)
+
+The Rust core, native CLI, and ABI3 preview binding now compose `M7T0` inside
+the existing authenticated `M7A0` envelope. This is a first usable folder
+preview, not a stable tree-format commitment. `M7T0` uses a 32-byte little-
+endian header: `M7T0` magic at bytes 0–3, version `u16` at 4–5, zero flags at
+6–7, entry count `u32` at 8–11, file count `u32` at 12–15, manifest length
+`u64` at 16–23, and total file bytes `u64` at 24–31. A bounded manifest lists
+every directory and file in strict UTF-8 byte order. Each row has a one-byte
+kind, three zero reserved bytes, a path length `u32`, a file length `u64`
+(zero for directories), and that many UTF-8 path bytes. Relative paths must
+already be NFC, use `/`, contain explicit
+directory parents, and avoid case-fold collisions and Windows-reserved or
+otherwise non-portable components. Each file's exact bytes follow in manifest
+order, followed by its SHA-256 digest. Empty directories are represented.
+Defaults cap the tree at 100,000 entries, a 64 MiB manifest, 4,096 bytes per
+relative path, and 8 GiB total file content; decoders can set lower or higher
+caller-owned ceilings.
+
+Encoding captures a metadata/identity manifest, streams each file once while
+hashing it, and repeats the topology and identity scan before publishing the
+archive through a same-directory temporary file. The archive cannot be inside
+its source tree or alias a source file. Symbolic links and special files are
+rejected. Extraction validates bounds and paths before creating entries, writes
+only into a private sibling staging directory, and renames that directory into
+a destination that must be new only after every file digest, M7A0 record,
+transcript footer, and physical EOF are verified. It never merges into or
+intentionally replaces a pre-existing destination. Concurrent actors with
+write access to the destination parent must serialize competing publishers;
+the preview does not claim a kernel-level no-replace directory primitive on
+every supported platform.
+
+The typed Python API exposes `encode_native_preview_tree`,
+`inspect_native_preview_tree`, and `decode_native_preview_tree`. The explicit
+Python CLI equivalents are `encode-native-preview-tree`,
+`inspect-native-preview-tree`, and `decode-native-preview-tree`; the native
+laboratory CLI offers `encode-tree-auth`, `inspect-tree-auth`, and
+`decode-tree-auth`. All remain opt-in and separate from stable dispatch.
 
 ## Resource bounds
 
@@ -151,12 +190,15 @@ is then uncertain and the publication cannot be rolled back.
 
 The mixed Maturin distribution contains a private
 `mosaic_archive._native` CPython 3.11+ ABI3 extension. The typed
-`mosaic_archive.native_preview` facade exposes only path-based regular-file
-operations:
+`mosaic_archive.native_preview` facade exposes path-based regular-file and
+directory-tree operations:
 
 - `encode_native_preview_file`;
 - `inspect_native_preview_file`; and
-- `decode_native_preview_file`.
+- `decode_native_preview_file`;
+- `encode_native_preview_tree`;
+- `inspect_native_preview_tree`; and
+- `decode_native_preview_tree`.
 
 The binding owns a zeroizing password copy, releases the Python GIL while Rust
 performs compression, KDF, authentication, or decode work, and delegates file
@@ -169,7 +211,8 @@ by the extension.
 
 The Python CLI keeps the preview outside normal archive dispatch through
 separate `encode-native-preview`, `inspect-native-preview`, and
-`decode-native-preview` commands. They accept a hidden prompt or
+`decode-native-preview` file commands plus the matching `*-tree` commands.
+They accept a hidden prompt or
 `--password-env NAME`, reject literal password arguments, and expose every
 native resource ceiling. MSC6 remains the default writer; normal decode and
 inspect do not auto-detect `M7A0` during this non-stable phase.
@@ -195,8 +238,8 @@ boundary.
 
 ## Deliberate gaps
 
-This sprint does not add file-tree metadata, permanent codec identifiers or
-fixtures, a stable MSC7 magic, normal format dispatch, PyPI trusted publishing,
+This sprint does not add permanent codec identifiers or fixtures, a stable
+MSC7 magic, normal format dispatch, PyPI trusted publishing,
 an attested competitive measurement, or an independent security review.
 `M7R0` remains useful as deterministic compression evidence; `M7A0`
 demonstrates the authenticated streaming composition and a real path-only
