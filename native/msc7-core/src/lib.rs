@@ -248,18 +248,22 @@ enum Lane {
     HighEntropy,
 }
 
-struct GearChunker<R: Read> {
+struct GearChunker<'a, R: Read> {
     reader: BufReader<R>,
+    cuts: &'a [u64],
+    position: u64,
     table: &'static [u16; 256],
     chunk: Vec<u8>,
     fingerprint: u16,
     finished: bool,
 }
 
-impl<R: Read> GearChunker<R> {
-    fn new(reader: R) -> Self {
+impl<'a, R: Read> GearChunker<'a, R> {
+    fn new(reader: R, cuts: &'a [u64]) -> Self {
         Self {
             reader: BufReader::with_capacity(64 * 1024, reader),
+            cuts,
+            position: 0,
             table: gear_table(),
             chunk: Vec::new(),
             fingerprint: 0,
@@ -280,7 +284,12 @@ impl<R: Read> GearChunker<R> {
 
             // Gear v1 starts hashing the byte that reaches MIN_CHUNK_SIZE.
             // Skip only the prefix before it, even when a read splits that prefix.
-            let remaining = MAX_CHUNK_SIZE - self.chunk.len();
+            let mut remaining = MAX_CHUNK_SIZE - self.chunk.len();
+            if let Some(&end) = self.cuts.first() {
+                debug_assert!(end > self.position);
+                remaining =
+                    remaining.min((end - self.position).min(MAX_CHUNK_SIZE as u64) as usize);
+            }
             let span = &available[..available.len().min(remaining)];
             let skip = (MIN_CHUNK_SIZE - 1)
                 .saturating_sub(self.chunk.len())
@@ -293,6 +302,10 @@ impl<R: Read> GearChunker<R> {
             let consumed = boundary.map_or(span.len(), |index| skip + index + 1);
             self.chunk.extend_from_slice(&span[..consumed]);
             self.reader.consume(consumed);
+            self.position += consumed as u64;
+            if self.cuts.first() == Some(&self.position) {
+                self.cuts = &self.cuts[1..];
+            }
             if boundary.is_some() || consumed == remaining {
                 self.fingerprint = 0;
                 return Ok(Some(std::mem::take(&mut self.chunk)));
@@ -427,7 +440,7 @@ fn compress_for_lane(
             let plain =
                 zstd::bulk::compress(data, 1).map_err(|_| Error::Codec("zstd encode failed"))?;
             if promising_delta4(data) {
-                let delta = zstd::bulk::compress(&delta4(data), 5)
+                let delta = zstd::bulk::compress(&delta4(data), 1)
                     .map_err(|_| Error::Codec("delta4 zstd encode failed"))?;
                 if delta.len() < plain.len() && delta.len() < data.len() {
                     return Ok((Codec::Delta4Zstd, delta));
@@ -568,8 +581,17 @@ fn write_header(writer: &mut impl Write) -> Result<()> {
 /// envelope, so file-oriented callers should publish through a temporary file.
 pub fn encode<R: Read, W: Write>(
     reader: R,
+    writer: W,
+    options: EncodeOptions,
+) -> Result<StreamStats> {
+    encode_with_cuts(reader, writer, options, &[])
+}
+
+fn encode_with_cuts<R: Read, W: Write>(
+    reader: R,
     mut writer: W,
     options: EncodeOptions,
+    cuts: &[u64],
 ) -> Result<StreamStats> {
     validate_encode_options(options)?;
     let pool = if options.threads == 1 {
@@ -587,7 +609,9 @@ pub fn encode<R: Read, W: Write>(
     let mut stats = StreamStats::default();
     let mut original_hash = Sha256::new();
     let mut dedup = DedupWindow::new();
-    let mut chunker = GearChunker::new(reader);
+    // Read at most one byte beyond the ceiling to distinguish EOF from overflow.
+    let mut chunker =
+        GearChunker::new(reader.take(options.max_input_bytes.saturating_add(1)), cuts);
     let mut pending = None;
     let mut original_offset = 0_u64;
 
@@ -611,6 +635,13 @@ pub fn encode<R: Read, W: Write>(
         }
         if chunks.len() > MAX_RECORDS_PER_SEGMENT {
             return Err(Error::Codec("CDC produced too many records in one segment"));
+        }
+        let next_original_bytes = stats
+            .original_bytes
+            .checked_add(segment_size as u64)
+            .ok_or(Error::Codec("decoded byte count overflows"))?;
+        if next_original_bytes > options.max_input_bytes {
+            return Err(Error::InvalidOptions("encode input byte limit is exceeded"));
         }
         let mut segment_hasher = Sha256::new();
         for chunk in &chunks {
@@ -659,13 +690,6 @@ pub fn encode<R: Read, W: Write>(
             .records
             .checked_add(records.len() as u64)
             .ok_or(Error::Codec("record count overflows"))?;
-        let next_original_bytes = stats
-            .original_bytes
-            .checked_add(segment_size as u64)
-            .ok_or(Error::Codec("decoded byte count overflows"))?;
-        if next_original_bytes > options.max_input_bytes {
-            return Err(Error::InvalidOptions("encode input byte limit is exceeded"));
-        }
         let segment_encoded = 4 + SEGMENT_HEADER_REST + records.len() * RECORD_SIZE + payload_len;
         let next_encoded_bytes = encoded_bytes
             .checked_add(segment_encoded as u64)
@@ -1275,10 +1299,13 @@ mod tests {
         assert_eq!(ends[0], MAX_CHUNK_SIZE);
         assert!(ends.len() > 3);
         for limit in [1, 53, MIN_CHUNK_SIZE - 1, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE] {
-            let mut chunker = GearChunker::new(Fragments {
-                input: &input,
-                limit,
-            });
+            let mut chunker = GearChunker::new(
+                Fragments {
+                    input: &input,
+                    limit,
+                },
+                &[],
+            );
             let mut start = 0;
             for &end in &ends {
                 let chunk = chunker.next_chunk()?.expect("missing chunk");
@@ -1301,7 +1328,7 @@ mod tests {
                     ^ (index.wrapping_mul(index) >> 13)) as u8
             })
             .collect();
-        let mut chunker = GearChunker::new(data.as_slice());
+        let mut chunker = GearChunker::new(data.as_slice(), &[]);
         let mut sizes = Vec::new();
         while let Some(chunk) = chunker.next_chunk()? {
             sizes.push(chunk.len());
@@ -1314,6 +1341,27 @@ mod tests {
                 67_099, 20_109, 39_179, 18_524, 62_764, 16_592, 33_839, 141_807, 127_800, 80_201,
                 52_938, 64_846, 19_282,
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_limit_reads_just_one_extra_byte_and_never_compresses_oversize_input() -> Result<()> {
+        let mut input = Cursor::new(vec![0u8; MAX_CHUNK_SIZE]);
+        let mut output = Vec::new();
+        let options = EncodeOptions {
+            threads: 1,
+            max_input_bytes: 37,
+        };
+        assert!(matches!(
+            encode(&mut input, &mut output, options),
+            Err(Error::InvalidOptions(_))
+        ));
+        assert_eq!(input.position(), 38);
+        assert_eq!(output.len(), HEADER_SIZE);
+        assert_eq!(
+            encode(&[0u8; 37][..], io::sink(), options)?.original_bytes,
+            37
         );
         Ok(())
     }

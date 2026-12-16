@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     AuthenticatedDecodeOptions, AuthenticatedEncodeOptions, AuthenticatedStats, Error, Result,
-    decode_authenticated, encode_authenticated,
+    authenticated::encode_authenticated_with_cuts, decode_authenticated,
 };
 
 const TREE_MAGIC: [u8; 4] = *b"M7T0";
@@ -665,6 +665,27 @@ impl Read for TreeReader<'_> {
     }
 }
 
+// Restart Gear at each large file and after its digest, so equal files can
+// reference every record even when their neighbors differ. Smaller files stay
+// solid. At most two extra cuts per 64 KiB keep an 8 MiB window below the
+// 1,024-record decoder limit even with natural cuts every 16 KiB.
+fn file_cuts(entries: &[TreeEntry], prefix_bytes: usize) -> Vec<u64> {
+    let mut offset = prefix_bytes as u64;
+    let mut cuts = Vec::new();
+    for file in entries.iter().filter(|e| e.kind == EntryKind::File) {
+        // make_manifest already checked the complete serialized length.
+        let end = offset + file.size + FILE_DIGEST_SIZE as u64;
+        if file.size >= crate::AVG_CHUNK_SIZE as u64 {
+            if cuts.last() != Some(&offset) {
+                cuts.push(offset);
+            }
+            cuts.push(end);
+        }
+        offset = end;
+    }
+    cuts
+}
+
 /// Encode a regular-file directory tree into a transactionally published M7A0 archive.
 ///
 /// The `M7T0` inner stream contains a bounded canonical manifest, file bytes in
@@ -688,14 +709,16 @@ pub fn encode_authenticated_tree(
     let (parent, archive_path) = canonical_output_path(output, &root)?;
     reject_archive_alias(&archive_path, &snapshot.entries)?;
     let prefix = make_manifest(&snapshot, options)?;
+    let cuts = file_cuts(&snapshot.entries, prefix.len());
     let mut temporary = NamedTempFile::new_in(&parent)?;
     let archive = {
         let mut writer = io::BufWriter::new(temporary.as_file_mut());
-        let archive = encode_authenticated(
+        let archive = encode_authenticated_with_cuts(
             TreeReader::new(&root, &snapshot.entries, prefix),
             &mut writer,
             password,
             options.authenticated,
+            &cuts,
         )?;
         writer.flush()?;
         archive

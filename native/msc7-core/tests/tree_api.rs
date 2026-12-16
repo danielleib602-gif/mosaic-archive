@@ -119,6 +119,37 @@ fn authenticated_tree_round_trips_unicode_empty_directories_and_deduplication() 
 }
 
 #[test]
+fn file_edges_recover_duplicate_binary_files_with_unrelated_neighbors() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let source = workspace.path().join("source");
+    let archive = workspace.path().join("tree.m7a");
+    let destination = workspace.path().join("restored");
+    fs::create_dir(&source)?;
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let block: Vec<u8> = (0..mosaic_msc7_core::AVG_CHUNK_SIZE)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    fs::write(source.join("1"), b"first prefix")?;
+    fs::write(source.join("2"), &block)?;
+    fs::write(source.join("3"), b"a different prefix")?;
+    fs::write(source.join("4"), &block)?;
+    fs::write(source.join("5"), &block)?;
+    let stats = encode_authenticated_tree(&source, &archive, PASSWORD, encode_options())
+        .expect("duplicate tree should encode");
+    assert!(stats.archive.core.deduplicated_records >= 2);
+    assert!(stats.archive.archive_bytes < block.len() as u64 + 8192);
+    decode_authenticated_tree(&archive, &destination, PASSWORD, decode_options())
+        .expect("file boundaries must survive restoration");
+    assert_eq!(files_under(&source)?, files_under(&destination)?);
+    Ok(())
+}
+
+#[test]
 fn authentication_failure_preserves_existing_tree_destination() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let source = workspace.path().join("source");

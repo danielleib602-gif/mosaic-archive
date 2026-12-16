@@ -18,7 +18,7 @@ use crate::auth_format::{
 };
 use crate::{
     DEFAULT_MAX_ENCODED_BYTES, DecodeOptions, EncodeOptions, Error, Result, StreamStats,
-    decode_with_options, encode, validate_decode_options, validate_encode_options,
+    decode_with_options, encode_with_cuts, validate_decode_options, validate_encode_options,
 };
 
 /// Default byte ceiling for the complete authenticated preview envelope.
@@ -99,11 +99,21 @@ pub fn encode_authenticated<R: Read, W: Write>(
     password: &[u8],
     options: AuthenticatedEncodeOptions,
 ) -> Result<AuthenticatedStats> {
+    encode_authenticated_with_cuts(reader, writer, password, options, &[])
+}
+
+pub(super) fn encode_authenticated_with_cuts<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    password: &[u8],
+    options: AuthenticatedEncodeOptions,
+    cuts: &[u64],
+) -> Result<AuthenticatedStats> {
     validate_password(password)?;
     validate_encode_options(options.core)?;
     let password = Zeroizing::new(password.to_vec());
     let mut authenticated = AuthenticatedWriter::new(writer, &password, options.kdf_log_n)?;
-    let core = encode(reader, &mut authenticated, options.core)?;
+    let core = encode_with_cuts(reader, &mut authenticated, options.core, cuts)?;
     authenticated.finish(core)
 }
 
