@@ -216,7 +216,13 @@ fn authenticated_but_unsafe_manifest_is_rejected_before_extraction() -> io::Resu
     let workspace = tempfile::tempdir()?;
     let archive = workspace.path().join("unsafe.m7a");
     let destination = workspace.path().join("restored");
-    for path in ["../escaped", "CON.txt", "CONIN$.txt", "C:/escape"] {
+    for path in [
+        "../escaped",
+        "CON.txt",
+        "CONIN$.txt",
+        "C:/escape",
+        "missing/parent/file",
+    ] {
         let mut manifest = Vec::new();
         manifest.extend_from_slice(&[1, 0, 0, 0]);
         manifest.extend_from_slice(&(path.len() as u32).to_le_bytes());

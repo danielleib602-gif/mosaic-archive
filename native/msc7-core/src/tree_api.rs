@@ -402,19 +402,14 @@ fn validate_entry_set(entries: &[TreeEntry], max_path_bytes: u32) -> Result<()> 
         }
         previous = Some(&entry.path);
     }
+    // Checking every direct edge also proves the complete ancestor chain.
     for entry in entries {
-        let mut parent = Path::new(&entry.path).parent();
-        while let Some(directory) = parent {
-            if directory.as_os_str().is_empty() {
-                break;
-            }
-            let parent_text = directory.to_str().unwrap_or_default().replace('\\', "/");
-            if exact.get(parent_text.as_str()) != Some(&EntryKind::Directory) {
-                return Err(invalid_input(
-                    "every tree path parent must be an explicit directory",
-                ));
-            }
-            parent = directory.parent();
+        if let Some((parent, _)) = entry.path.rsplit_once('/')
+            && exact.get(parent) != Some(&EntryKind::Directory)
+        {
+            return Err(invalid_input(
+                "every tree path parent must be an explicit directory",
+            ));
         }
     }
     Ok(())
@@ -807,7 +802,7 @@ fn parse_manifest(
     let mut offset = 0_usize;
     let mut files = 0_u32;
     let mut total_file_bytes = 0_u64;
-    let mut previous: Option<String> = None;
+    let mut previous: Option<&str> = None;
     for _ in 0..header.entry_count {
         let end = offset
             .checked_add(MANIFEST_ENTRY_SIZE)
@@ -836,12 +831,9 @@ fn parse_manifest(
                 .get(end..path_end)
                 .ok_or_else(|| invalid_data("tree path bytes are truncated"))?,
         )
-        .map_err(|_| invalid_data("tree path is not valid UTF-8"))?
-        .to_owned();
-        if !validate_relative_path(&path, options.max_path_bytes)
-            || previous
-                .as_ref()
-                .is_some_and(|prior| prior.as_bytes() >= path.as_bytes())
+        .map_err(|_| invalid_data("tree path is not valid UTF-8"))?;
+        if !validate_relative_path(path, options.max_path_bytes)
+            || previous.is_some_and(|prior| prior >= path)
         {
             return Err(invalid_data(
                 "tree paths are unsafe or not canonically ordered",
@@ -861,13 +853,21 @@ fn parse_manifest(
             ));
         }
         let folded: String = path.case_fold().nfc().collect();
-        if !portable.insert(folded) || exact.insert(path.clone(), kind).is_some() {
+        if !portable.insert(folded) || exact.insert(path, kind).is_some() {
             return Err(invalid_data(
                 "tree manifest contains a portable path collision",
             ));
         }
-        previous = Some(path.clone());
-        entries.push((kind, path, size));
+        // Canonical ordering places a parent before any of its descendants.
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && exact.get(parent) != Some(&EntryKind::Directory)
+        {
+            return Err(invalid_data(
+                "tree manifest omits a path's parent directory",
+            ));
+        }
+        previous = Some(path);
+        entries.push((kind, path.to_owned(), size));
         offset = path_end;
     }
     if offset != bytes.len()
@@ -877,21 +877,6 @@ fn parse_manifest(
         return Err(invalid_data(
             "tree manifest counts or lengths are inconsistent",
         ));
-    }
-    for (_, path, _) in &entries {
-        let mut parent = Path::new(path).parent();
-        while let Some(directory) = parent {
-            if directory.as_os_str().is_empty() {
-                break;
-            }
-            let parent_text = directory.to_str().unwrap_or_default().replace('\\', "/");
-            if exact.get(&parent_text) != Some(&EntryKind::Directory) {
-                return Err(invalid_data(
-                    "tree manifest omits a path's parent directory",
-                ));
-            }
-            parent = directory.parent();
-        }
     }
     Ok(entries)
 }
@@ -1149,9 +1134,14 @@ fn new_destination_stage(destination: &Path) -> Result<(PathBuf, TempDir)> {
         .file_name()
         .ok_or_else(|| invalid_input("tree extraction destination must have a file name"))?;
     let destination = canonical_parent.join(name);
-    let stage = tempfile::Builder::new()
-        .prefix(".mosaic-tree-stage-")
-        .tempdir_in(&canonical_parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".mosaic-tree-stage-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = builder.tempdir_in(&canonical_parent)?;
     Ok((destination, stage))
 }
 
@@ -1160,7 +1150,8 @@ fn new_destination_stage(destination: &Path) -> Result<(PathBuf, TempDir)> {
 /// A destination that exists at either validation point is rejected and never
 /// merged into. The directory becomes visible only after outer authentication,
 /// the canonical manifest, every per-file digest, and physical EOF are verified.
-/// Callers sharing the destination parent must serialize competing publishers.
+/// Linux and macOS use exclusive rename. Use a trusted destination parent and
+/// serialize competing publishers on platforms without exclusive publication.
 pub fn decode_authenticated_tree(
     input: &Path,
     destination: &Path,
@@ -1225,6 +1216,16 @@ pub fn inspect_authenticated_tree(
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_stage_is_private_from_creation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir()?;
+        let (_, stage) = new_destination_stage(&parent.path().join("restored"))?;
+        assert_eq!(fs::metadata(stage.path())?.permissions().mode() & 0o077, 0);
+        Ok(())
+    }
 
     #[test]
     fn scan_honors_exact_manifest_budget_before_serialization() -> Result<()> {

@@ -338,28 +338,44 @@ fn entropy(data: &[u8]) -> f64 {
 }
 
 fn delta4(data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len());
-    for (index, &byte) in data.iter().enumerate() {
-        output.push(if index < 4 {
-            byte
-        } else {
-            byte.wrapping_sub(data[index - 4])
-        });
+    let mut output = data.to_vec();
+    for (byte, &previous) in output.iter_mut().skip(4).zip(data) {
+        *byte = byte.wrapping_sub(previous);
     }
     output
 }
 
-fn inverse_delta4(data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len());
-    for (index, &byte) in data.iter().enumerate() {
-        let value = if index < 4 {
-            byte
-        } else {
-            byte.wrapping_add(output[index - 4])
-        };
-        output.push(value);
+fn inverse_delta4(data: &mut [u8]) {
+    for index in 4..data.len() {
+        data[index] = data[index].wrapping_add(data[index - 4]);
     }
-    output
+}
+
+// A nearly uniform byte histogram can hide four correlated channels.
+// Bound the probe independently of record size. An unrepresentative sample
+// only costs an extra compression trial or misses a possible improvement.
+fn promising_delta4(data: &[u8]) -> bool {
+    const SPAN: usize = 128;
+    if data.len() < 4 * SPAN + 4 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0;
+    for part in 0..4 {
+        let start = part * (data.len() - SPAN - 4) / 3;
+        let sample = &data[start..start + SPAN + 4];
+        for (&next, &prev) in sample[4..].iter().zip(sample) {
+            let slot = &mut seen[usize::from(next.wrapping_sub(prev))];
+            if !*slot {
+                *slot = true;
+                distinct += 1;
+                if distinct > 96 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn choose_lane(data: &[u8]) -> (Lane, Option<Vec<u8>>) {
@@ -407,10 +423,18 @@ fn compress_for_lane(
             )
             .map_err(|_| Error::Codec("zstd encode failed"))?,
         ),
-        Lane::HighEntropy => (
-            Codec::Zstd,
-            zstd::bulk::compress(data, 1).map_err(|_| Error::Codec("zstd encode failed"))?,
-        ),
+        Lane::HighEntropy => {
+            let plain =
+                zstd::bulk::compress(data, 1).map_err(|_| Error::Codec("zstd encode failed"))?;
+            if promising_delta4(data) {
+                let delta = zstd::bulk::compress(&delta4(data), 5)
+                    .map_err(|_| Error::Codec("delta4 zstd encode failed"))?;
+                if delta.len() < plain.len() && delta.len() < data.len() {
+                    return Ok((Codec::Delta4Zstd, delta));
+                }
+            }
+            (Codec::Zstd, plain)
+        }
     };
     // Record headers are part of both exact encoded sizes. Ties select raw.
     let encoded_size = RECORD_SIZE
@@ -463,10 +487,15 @@ impl DedupWindow {
         }
 
         let digest: [u8; 32] = Sha256::digest(&chunk).into();
-        let duplicate = self.latest.get(&digest).and_then(|entry| {
-            (entry.data.as_ref() == chunk.as_slice()).then_some(offset - entry.offset)
-        });
-        let data: Arc<[u8]> = chunk.into();
+        let duplicate = self
+            .latest
+            .get(&digest)
+            .filter(|entry| entry.data.as_ref() == chunk.as_slice());
+        let distance = duplicate.map(|entry| offset - entry.offset);
+        let data = match duplicate {
+            Some(entry) => Arc::clone(&entry.data),
+            None => Arc::<[u8]>::from(chunk),
+        };
         let entry = DedupEntry {
             digest,
             offset,
@@ -475,7 +504,7 @@ impl DedupWindow {
         self.latest.insert(digest, entry.clone());
         self.ordered.push_back(entry);
 
-        match duplicate {
+        match distance {
             None => PreparedRecord::Data { data },
             Some(distance) => PreparedRecord::Reference {
                 raw_len: data.len() as u32,
@@ -543,10 +572,16 @@ pub fn encode<R: Read, W: Write>(
     options: EncodeOptions,
 ) -> Result<StreamStats> {
     validate_encode_options(options)?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads)
-        .build()
-        .map_err(|_| Error::InvalidOptions("could not construct worker pool"))?;
+    let pool = if options.threads == 1 {
+        None
+    } else {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(options.threads)
+                .build()
+                .map_err(|_| Error::InvalidOptions("could not construct worker pool"))?,
+        )
+    };
     write_header(&mut writer)?;
     let mut encoded_bytes = HEADER_SIZE as u64;
     let mut stats = StreamStats::default();
@@ -596,12 +631,18 @@ pub fn encode<R: Read, W: Write>(
             })
             .collect();
         original_offset = offset;
-        let records: Vec<EncodedRecord> = pool.install(|| {
-            prepared
-                .par_iter()
+        let records = match &pool {
+            Some(pool) => pool.install(|| {
+                prepared
+                    .par_iter()
+                    .map(encode_record)
+                    .collect::<Result<Vec<_>>>()
+            })?,
+            None => prepared
+                .iter()
                 .map(encode_record)
-                .collect::<Result<Vec<_>>>()
-        })?;
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let payload_len: usize = records
             .iter()
@@ -738,11 +779,11 @@ impl DecodeHistory {
     }
 }
 
-fn decode_payload(codec: Codec, payload: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+fn decode_payload(codec: Codec, payload: Vec<u8>, raw_len: usize) -> Result<Vec<u8>> {
     let output = match codec {
-        Codec::Raw => payload.to_vec(),
+        Codec::Raw => payload,
         Codec::Lzma2 => {
-            let cursor = Cursor::new(payload);
+            let cursor = Cursor::new(&payload);
             let reader = Lzma2Reader::new(cursor, LZMA2_DICT_SIZE, None);
             let mut limited = reader.take(raw_len as u64 + 1);
             let mut decoded = Vec::with_capacity(raw_len.min(MAX_CHUNK_SIZE));
@@ -756,13 +797,12 @@ fn decode_payload(codec: Codec, payload: &[u8], raw_len: usize) -> Result<Vec<u8
             decoded
         }
         Codec::Delta4Zstd | Codec::Zstd => {
-            let decoded = zstd::bulk::decompress(payload, raw_len + 1)
+            let mut decoded = zstd::bulk::decompress(&payload, raw_len + 1)
                 .map_err(|_| Error::InvalidFormat("zstd payload is malformed"))?;
             if codec == Codec::Delta4Zstd {
-                inverse_delta4(&decoded)
-            } else {
-                decoded
+                inverse_delta4(&mut decoded);
             }
+            decoded
         }
     };
     if output.len() != raw_len {
@@ -961,7 +1001,7 @@ pub fn decode_with_options<R: Read, W: Write>(
                 let mut payload = vec![0_u8; descriptor.value as usize];
                 read_exact_format(&mut reader, &mut payload, "record payload is truncated")?;
                 let decoded =
-                    decode_payload(descriptor.codec, &payload, descriptor.raw_len as usize)?;
+                    decode_payload(descriptor.codec, payload, descriptor.raw_len as usize)?;
                 match descriptor.codec {
                     Codec::Raw => stats.raw_records += 1,
                     Codec::Lzma2 => stats.lzma2_records += 1,
@@ -1294,6 +1334,53 @@ mod tests {
         assert_eq!(choose_lane(&standard).0, Lane::Standard);
         assert_eq!(choose_lane(&delta).0, Lane::Delta4);
         assert_eq!(choose_lane(&high).0, Lane::HighEntropy);
+    }
+
+    #[test]
+    fn uniform_bytes_with_predictable_deltas_win_on_exact_size() -> Result<()> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let deltas: Vec<u8> = (0..128 * 1024 + 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state as u8 & 7).wrapping_sub(3)
+            })
+            .collect();
+        let mut samples = deltas.clone();
+        inverse_delta4(&mut samples);
+        assert_eq!(delta4(&samples), deltas);
+        let (lane, _) = choose_lane(&samples);
+        assert_eq!(lane, Lane::HighEntropy);
+        let (codec, payload) = compress_for_lane(&samples, lane, None)?;
+        assert_eq!(codec, Codec::Delta4Zstd);
+        assert!(payload.len() < zstd::bulk::compress(&samples, 1)?.len() / 2);
+        assert_eq!(decode_payload(codec, payload, samples.len())?, samples);
+        Ok(())
+    }
+
+    #[test]
+    fn misleading_delta_probe_never_increases_encoded_size() -> Result<()> {
+        let mut data: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        // Each probe sees constant bytes. A long repeated block in the
+        // unsampled regions also compresses well without a transform.
+        for part in 0..4 {
+            let start = part * (data.len() - 132) / 3;
+            data[start..start + 132].fill(0);
+        }
+        assert!(promising_delta4(&data));
+        let (codec, payload) = compress_for_lane(&data, Lane::HighEntropy, None)?;
+        assert!(payload.len() <= zstd::bulk::compress(&data, 1)?.len().min(data.len()));
+        assert_eq!(decode_payload(codec, payload, data.len())?, data);
+        for size in 0..=520 {
+            let mut transformed = delta4(&data[..size]);
+            inverse_delta4(&mut transformed);
+            assert_eq!(transformed, data[..size]);
+            if size < 516 {
+                assert!(!promising_delta4(&data[..size]));
+            }
+        }
+        Ok(())
     }
 
     #[test]
