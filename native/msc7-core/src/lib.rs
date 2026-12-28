@@ -483,6 +483,32 @@ impl DedupWindow {
         }
     }
 
+    // An inserted header can shift the first natural boundary by exactly the
+    // header length. Only consider a bounded set of recent, whole chunks.
+    // The normal digest index and byte check still decide every reference.
+    fn prefix_len(&self, chunk: &[u8], offset: u64) -> usize {
+        const MAX_PREFIX: usize = 4096;
+        let mut best = MAX_PREFIX + 1;
+        for entry in self.ordered.iter().rev().take(32) {
+            let len = entry.data.len();
+            if len < MIN_CHUNK_SIZE || len > chunk.len() {
+                continue;
+            }
+            let prefix = chunk.len() - len;
+            if prefix < best
+                && offset - entry.offset + prefix as u64 <= DEDUP_WINDOW_SIZE as u64
+                && chunk[prefix..prefix + 16] == entry.data[..16]
+                && chunk[prefix..] == *entry.data
+            {
+                if prefix == 0 {
+                    return 0;
+                }
+                best = prefix;
+            }
+        }
+        if best <= MAX_PREFIX { best } else { 0 }
+    }
+
     fn prepare(&mut self, chunk: Vec<u8>, offset: u64) -> PreparedRecord {
         while self
             .ordered
@@ -633,9 +659,6 @@ fn encode_with_cuts<R: Read, W: Write>(
             segment_size += chunk.len();
             chunks.push(chunk);
         }
-        if chunks.len() > MAX_RECORDS_PER_SEGMENT {
-            return Err(Error::Codec("CDC produced too many records in one segment"));
-        }
         let next_original_bytes = stats
             .original_bytes
             .checked_add(segment_size as u64)
@@ -649,19 +672,31 @@ fn encode_with_cuts<R: Read, W: Write>(
             original_hash.update(chunk);
         }
         let segment_hash: [u8; 32] = segment_hasher.finalize().into();
-        let mut offset = original_offset;
-        let prepared: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
-                let record = dedup.prepare(chunk, offset);
-                offset += u64::from(match &record {
-                    PreparedRecord::Data { data } => data.len() as u32,
-                    PreparedRecord::Reference { raw_len, .. } => *raw_len,
-                });
-                record
-            })
-            .collect();
-        original_offset = offset;
+        let mut prepared = Vec::with_capacity(chunks.len());
+        for mut chunk in chunks {
+            // Even cuts start files, odd cuts end them. At most three extra
+            // boundaries per >=64 KiB file (including the optional prefix)
+            // plus Gear's 16 KiB minimum fit in 1,024 records per 8 MiB.
+            if !cuts.is_empty()
+                && cuts
+                    .binary_search(&original_offset)
+                    .is_ok_and(|i| i % 2 == 0)
+            {
+                let prefix = dedup.prefix_len(&chunk, original_offset);
+                if prefix != 0 {
+                    let body = chunk.split_off(prefix);
+                    prepared.push(dedup.prepare(chunk, original_offset));
+                    original_offset += prefix as u64;
+                    chunk = body;
+                }
+            }
+            let len = chunk.len();
+            prepared.push(dedup.prepare(chunk, original_offset));
+            original_offset += len as u64;
+        }
+        if prepared.len() > MAX_RECORDS_PER_SEGMENT {
+            return Err(Error::Codec("file boundaries exceed the record limit"));
+        }
         let records = match &pool {
             Some(pool) => pool.install(|| {
                 prepared
@@ -1136,6 +1171,27 @@ mod tests {
         assert_eq!(output, input);
         assert_eq!(decoded.original_bytes, input.len() as u64);
         Ok(())
+    }
+
+    #[test]
+    fn shifted_reuse_requires_an_exact_recent_body_and_prefers_whole_records() {
+        let mut history = DedupWindow::new();
+        let body = vec![1; MIN_CHUNK_SIZE];
+        let mut shifted = vec![2; 4096];
+        shifted.extend_from_slice(&body);
+        history.prepare(body.clone(), 0);
+        let last = DEDUP_WINDOW_SIZE as u64 - 4096;
+        assert_eq!(history.prefix_len(&shifted, last), 4096);
+        assert_eq!(history.prefix_len(&shifted, last + 1), 0);
+        shifted.insert(0, 2);
+        assert_eq!(history.prefix_len(&shifted, 65536), 0);
+        shifted.remove(0);
+        *shifted.last_mut().unwrap() = 9;
+        assert_eq!(history.prefix_len(&shifted, 65536), 0);
+        *shifted.last_mut().unwrap() = 1;
+        history.prepare(shifted.clone(), 65536);
+        history.prepare(body, 131072);
+        assert_eq!(history.prefix_len(&shifted, 196608), 0);
     }
 
     #[test]

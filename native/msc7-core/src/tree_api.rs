@@ -665,23 +665,19 @@ impl Read for TreeReader<'_> {
     }
 }
 
-// Restart Gear at each large file and after its digest, so equal files can
-// reference every record even when their neighbors differ. Smaller files stay
-// solid. At most two extra cuts per 64 KiB keep an 8 MiB window below the
-// 1,024-record decoder limit even with natural cuts every 16 KiB.
+// Emit start/end pairs for large file payloads. A changed file digest must
+// not prevent reuse of the final chunk. Digests and small files stay solid.
 fn file_cuts(entries: &[TreeEntry], prefix_bytes: usize) -> Vec<u64> {
     let mut offset = prefix_bytes as u64;
     let mut cuts = Vec::new();
     for file in entries.iter().filter(|e| e.kind == EntryKind::File) {
         // make_manifest already checked the complete serialized length.
-        let end = offset + file.size + FILE_DIGEST_SIZE as u64;
+        let end = offset + file.size;
         if file.size >= crate::AVG_CHUNK_SIZE as u64 {
-            if cuts.last() != Some(&offset) {
-                cuts.push(offset);
-            }
+            cuts.push(offset);
             cuts.push(end);
         }
-        offset = end;
+        offset = end + FILE_DIGEST_SIZE as u64;
     }
     cuts
 }

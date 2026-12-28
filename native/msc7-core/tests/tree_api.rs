@@ -139,9 +139,12 @@ fn file_edges_recover_duplicate_binary_files_with_unrelated_neighbors() -> io::R
     fs::write(source.join("3"), b"a different prefix")?;
     fs::write(source.join("4"), &block)?;
     fs::write(source.join("5"), &block)?;
+    let mut shifted = b"updated local metadata\n".to_vec();
+    shifted.extend_from_slice(&block);
+    fs::write(source.join("6"), shifted)?;
     let stats = encode_authenticated_tree(&source, &archive, PASSWORD, encode_options())
         .expect("duplicate tree should encode");
-    assert!(stats.archive.core.deduplicated_records >= 2);
+    assert!(stats.archive.core.deduplicated_records >= 3);
     assert!(stats.archive.archive_bytes < block.len() as u64 + 8192);
     decode_authenticated_tree(&archive, &destination, PASSWORD, decode_options())
         .expect("file boundaries must survive restoration");
