@@ -506,7 +506,18 @@ impl DedupWindow {
                 best = prefix;
             }
         }
-        if best <= MAX_PREFIX { best } else { 0 }
+        if best > MAX_PREFIX {
+            return 0;
+        }
+        // The entire chunk may still be in the 8 MiB index even when it
+        // predates the short suffix search. Prefer its single reference.
+        let digest: [u8; 32] = Sha256::digest(chunk).into();
+        if self.latest.get(&digest).is_some_and(|entry| {
+            offset - entry.offset <= DEDUP_WINDOW_SIZE as u64 && chunk == entry.data.as_ref()
+        }) {
+            return 0;
+        }
+        best
     }
 
     fn prepare(&mut self, chunk: Vec<u8>, offset: u64) -> PreparedRecord {
@@ -1190,6 +1201,9 @@ mod tests {
         assert_eq!(history.prefix_len(&shifted, 65536), 0);
         *shifted.last_mut().unwrap() = 1;
         history.prepare(shifted.clone(), 65536);
+        for index in 0..32 {
+            history.prepare(vec![index], 100_000 + u64::from(index));
+        }
         history.prepare(body, 131072);
         assert_eq!(history.prefix_len(&shifted, 196608), 0);
     }
