@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use mosaic_msc7_core::{
     AuthenticatedDecodeOptions, AuthenticatedEncodeOptions, AuthenticatedStats, DecodeOptions,
-    EncodeOptions, Error, decode_authenticated_file, encode_authenticated_file,
-    inspect_authenticated_file,
+    EncodeOptions, Error, TreeDecodeOptions, TreeEncodeOptions, TreeStats,
+    decode_authenticated_file, decode_authenticated_tree, encode_authenticated_file,
+    encode_authenticated_tree, inspect_authenticated_file, inspect_authenticated_tree,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyOSError};
@@ -14,7 +15,7 @@ use pyo3::types::PyDict;
 use zeroize::Zeroizing;
 
 /// Version of the private Rust/Python binding contract.
-pub const BINDING_API_VERSION: u8 = 1;
+pub const BINDING_API_VERSION: u8 = 2;
 
 create_exception!(mosaic_archive._native, AuthenticationError, PyException);
 create_exception!(mosaic_archive._native, FormatError, PyException);
@@ -131,6 +132,55 @@ fn stats_to_python<'py>(
     values.set_item("padding_bytes", stats.padding_bytes)?;
     values.set_item("authentication_bytes", stats.authentication_bytes)?;
     values.set_item("inner_ratio", stats.core.ratio())?;
+    values.set_item("archive_ratio", archive_ratio)?;
+    Ok(values)
+}
+
+fn tree_stats_to_python<'py>(
+    py: Python<'py>,
+    stats: TreeStats,
+    hash_verified: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let values = PyDict::new(py);
+    let original_size = stats.total_file_bytes;
+    let archive_ratio = if original_size == 0 {
+        0.0
+    } else {
+        stats.archive.archive_bytes as f64 / original_size as f64
+    };
+    let inner_ratio = if original_size == 0 {
+        0.0
+    } else {
+        stats.archive.core.encoded_bytes as f64 / original_size as f64
+    };
+    values.set_item("format_name", "M7A0")?;
+    values.set_item("archive_kind", "tree")?;
+    values.set_item("tree_format", "M7T0")?;
+    values.set_item("status", "non-stable-preview")?;
+    values.set_item("stable", false)?;
+    values.set_item("encrypted", true)?;
+    values.set_item("authenticated", true)?;
+    values.set_item("hash_verified", hash_verified)?;
+    values.set_item("original_size", original_size)?;
+    values.set_item("file_count", stats.file_count)?;
+    values.set_item("directory_count", stats.directory_count)?;
+    values.set_item("manifest_size", stats.manifest_bytes)?;
+    values.set_item("inner_encoded_size", stats.archive.core.encoded_bytes)?;
+    values.set_item("archive_size", stats.archive.archive_bytes)?;
+    values.set_item("segment_count", stats.archive.core.segments)?;
+    values.set_item("record_count", stats.archive.core.records)?;
+    values.set_item(
+        "deduplicated_records",
+        stats.archive.core.deduplicated_records,
+    )?;
+    values.set_item("raw_records", stats.archive.core.raw_records)?;
+    values.set_item("lzma2_records", stats.archive.core.lzma2_records)?;
+    values.set_item("delta_zstd_records", stats.archive.core.delta_zstd_records)?;
+    values.set_item("zstd_records", stats.archive.core.zstd_records)?;
+    values.set_item("data_records", stats.archive.data_records)?;
+    values.set_item("padding_bytes", stats.archive.padding_bytes)?;
+    values.set_item("authentication_bytes", stats.archive.authentication_bytes)?;
+    values.set_item("inner_ratio", inner_ratio)?;
     values.set_item("archive_ratio", archive_ratio)?;
     Ok(values)
 }
@@ -253,6 +303,129 @@ fn inspect_file<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (input, output, password, *, threads=1, kdf_log_n=17, max_input_bytes=8_589_934_592, max_entries=100_000, max_manifest_bytes=67_108_864, max_path_bytes=4096, max_total_file_bytes=8_589_934_592))]
+fn encode_tree<'py>(
+    py: Python<'py>,
+    input: PathBuf,
+    output: PathBuf,
+    password: &[u8],
+    threads: usize,
+    kdf_log_n: u8,
+    max_input_bytes: u64,
+    max_entries: u32,
+    max_manifest_bytes: u64,
+    max_path_bytes: u32,
+    max_total_file_bytes: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let password = Zeroizing::new(password.to_vec());
+    let options = TreeEncodeOptions {
+        authenticated: AuthenticatedEncodeOptions {
+            core: EncodeOptions {
+                threads,
+                max_input_bytes,
+            },
+            kdf_log_n,
+        },
+        max_entries,
+        max_manifest_bytes,
+        max_path_bytes,
+        max_total_file_bytes,
+    };
+    let stats = py
+        .detach(|| encode_authenticated_tree(&input, &output, password.as_slice(), options))
+        .map_err(|error| to_python_error(py, error, "native preview tree encode"))?;
+    tree_stats_to_python(py, stats, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (input, output, password, *, max_output_bytes=8_589_934_592, max_encoded_bytes=8_606_711_808, max_segments=131_072, max_records=2_000_000, max_expansion_ratio=16_384, max_archive_bytes=8_673_820_672, max_data_records=1_000_000, max_kdf_log_n=17, max_entries=100_000, max_manifest_bytes=67_108_864, max_path_bytes=4096, max_total_file_bytes=8_589_934_592))]
+fn decode_tree<'py>(
+    py: Python<'py>,
+    input: PathBuf,
+    output: PathBuf,
+    password: &[u8],
+    max_output_bytes: u64,
+    max_encoded_bytes: u64,
+    max_segments: u32,
+    max_records: u64,
+    max_expansion_ratio: u64,
+    max_archive_bytes: u64,
+    max_data_records: u64,
+    max_kdf_log_n: u8,
+    max_entries: u32,
+    max_manifest_bytes: u64,
+    max_path_bytes: u32,
+    max_total_file_bytes: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let password = Zeroizing::new(password.to_vec());
+    let options = TreeDecodeOptions {
+        authenticated: decode_options(
+            max_output_bytes,
+            max_encoded_bytes,
+            max_segments,
+            max_records,
+            max_expansion_ratio,
+            max_archive_bytes,
+            max_data_records,
+            max_kdf_log_n,
+        ),
+        max_entries,
+        max_manifest_bytes,
+        max_path_bytes,
+        max_total_file_bytes,
+    };
+    let stats = py
+        .detach(|| decode_authenticated_tree(&input, &output, password.as_slice(), options))
+        .map_err(|error| to_python_error(py, error, "native preview tree decode"))?;
+    tree_stats_to_python(py, stats, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (input, password, *, max_output_bytes=8_589_934_592, max_encoded_bytes=8_606_711_808, max_segments=131_072, max_records=2_000_000, max_expansion_ratio=16_384, max_archive_bytes=8_673_820_672, max_data_records=1_000_000, max_kdf_log_n=17, max_entries=100_000, max_manifest_bytes=67_108_864, max_path_bytes=4096, max_total_file_bytes=8_589_934_592))]
+fn inspect_tree<'py>(
+    py: Python<'py>,
+    input: PathBuf,
+    password: &[u8],
+    max_output_bytes: u64,
+    max_encoded_bytes: u64,
+    max_segments: u32,
+    max_records: u64,
+    max_expansion_ratio: u64,
+    max_archive_bytes: u64,
+    max_data_records: u64,
+    max_kdf_log_n: u8,
+    max_entries: u32,
+    max_manifest_bytes: u64,
+    max_path_bytes: u32,
+    max_total_file_bytes: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let password = Zeroizing::new(password.to_vec());
+    let options = TreeDecodeOptions {
+        authenticated: decode_options(
+            max_output_bytes,
+            max_encoded_bytes,
+            max_segments,
+            max_records,
+            max_expansion_ratio,
+            max_archive_bytes,
+            max_data_records,
+            max_kdf_log_n,
+        ),
+        max_entries,
+        max_manifest_bytes,
+        max_path_bytes,
+        max_total_file_bytes,
+    };
+    let stats = py
+        .detach(|| inspect_authenticated_tree(&input, password.as_slice(), options))
+        .map_err(|error| to_python_error(py, error, "native preview tree inspect"))?;
+    tree_stats_to_python(py, stats, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_options(
     max_output_bytes: u64,
     max_encoded_bytes: u64,
@@ -290,5 +463,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode_file, module)?)?;
     module.add_function(wrap_pyfunction!(decode_file, module)?)?;
     module.add_function(wrap_pyfunction!(inspect_file, module)?)?;
+    module.add_function(wrap_pyfunction!(encode_tree, module)?)?;
+    module.add_function(wrap_pyfunction!(decode_tree, module)?)?;
+    module.add_function(wrap_pyfunction!(inspect_tree, module)?)?;
     Ok(())
 }

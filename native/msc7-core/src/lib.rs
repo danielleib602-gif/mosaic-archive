@@ -8,6 +8,7 @@
 mod auth_format;
 mod authenticated;
 mod file_api;
+mod tree_api;
 
 pub use auth_format::AUTHENTICATED_MAGIC;
 pub use authenticated::{
@@ -17,6 +18,11 @@ pub use authenticated::{
 };
 pub use file_api::{
     decode_authenticated_file, encode_authenticated_file, inspect_authenticated_file,
+};
+pub use tree_api::{
+    DEFAULT_MAX_TREE_ENTRIES, DEFAULT_MAX_TREE_MANIFEST_BYTES, DEFAULT_MAX_TREE_PATH_BYTES,
+    DEFAULT_MAX_TREE_TOTAL_FILE_BYTES, TreeDecodeOptions, TreeEncodeOptions, TreeStats,
+    decode_authenticated_tree, encode_authenticated_tree, inspect_authenticated_tree,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -242,20 +248,24 @@ enum Lane {
     HighEntropy,
 }
 
-struct GearChunker<R: Read> {
+struct GearChunker<'a, R: Read> {
     reader: BufReader<R>,
-    table: [u64; 256],
+    cuts: &'a [u64],
+    position: u64,
+    table: &'static [u16; 256],
     chunk: Vec<u8>,
-    fingerprint: u64,
+    fingerprint: u16,
     finished: bool,
 }
 
-impl<R: Read> GearChunker<R> {
-    fn new(reader: R) -> Self {
+impl<'a, R: Read> GearChunker<'a, R> {
+    fn new(reader: R, cuts: &'a [u64]) -> Self {
         Self {
             reader: BufReader::with_capacity(64 * 1024, reader),
+            cuts,
+            position: 0,
             table: gear_table(),
-            chunk: Vec::with_capacity(MIN_CHUNK_SIZE),
+            chunk: Vec::new(),
             fingerprint: 0,
             finished: false,
         }
@@ -266,54 +276,59 @@ impl<R: Read> GearChunker<R> {
             return Ok(None);
         }
         loop {
-            let mut consumed = 0;
-            let mut boundary = false;
-            {
-                let available = self.reader.fill_buf()?;
-                if available.is_empty() {
-                    self.finished = true;
-                    return if self.chunk.is_empty() {
-                        Ok(None)
-                    } else {
-                        self.fingerprint = 0;
-                        Ok(Some(std::mem::take(&mut self.chunk)))
-                    };
-                }
-                for &byte in available {
-                    self.chunk.push(byte);
-                    consumed += 1;
-                    if self.chunk.len() >= MIN_CHUNK_SIZE {
-                        self.fingerprint = ((self.fingerprint << 1)
-                            ^ self.table[usize::from(byte)])
-                            & (AVG_CHUNK_SIZE as u64 - 1);
-                        if self.fingerprint == 0 || self.chunk.len() == MAX_CHUNK_SIZE {
-                            boundary = true;
-                            break;
-                        }
-                    }
-                }
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                self.finished = true;
+                return Ok((!self.chunk.is_empty()).then(|| std::mem::take(&mut self.chunk)));
             }
+
+            // Gear v1 starts hashing the byte that reaches MIN_CHUNK_SIZE.
+            // Skip only the prefix before it, even when a read splits that prefix.
+            let mut remaining = MAX_CHUNK_SIZE - self.chunk.len();
+            if let Some(&end) = self.cuts.first() {
+                debug_assert!(end > self.position);
+                remaining =
+                    remaining.min((end - self.position).min(MAX_CHUNK_SIZE as u64) as usize);
+            }
+            let span = &available[..available.len().min(remaining)];
+            let skip = (MIN_CHUNK_SIZE - 1)
+                .saturating_sub(self.chunk.len())
+                .min(span.len());
+            let mut fingerprint = self.fingerprint;
+            let boundary = span[skip..].iter().position(|&byte| {
+                fingerprint = (fingerprint << 1) ^ self.table[usize::from(byte)];
+                fingerprint == 0
+            });
+            let consumed = boundary.map_or(span.len(), |index| skip + index + 1);
+            self.chunk.extend_from_slice(&span[..consumed]);
             self.reader.consume(consumed);
-            if boundary {
-                self.fingerprint = 0;
-                return Ok(Some(std::mem::replace(
-                    &mut self.chunk,
-                    Vec::with_capacity(MIN_CHUNK_SIZE),
-                )));
+            self.position += consumed as u64;
+            if self.cuts.first() == Some(&self.position) {
+                self.cuts = &self.cuts[1..];
             }
+            if boundary.is_some() || consumed == remaining {
+                self.fingerprint = 0;
+                return Ok(Some(std::mem::take(&mut self.chunk)));
+            }
+            self.fingerprint = fingerprint;
         }
     }
 }
 
-fn gear_table() -> [u64; 256] {
-    std::array::from_fn(|value| {
-        let digest = Sha256::digest([b"Mosaic-Gear-v1/".as_slice(), &[7, value as u8]].concat());
-        u64::from_be_bytes(
-            digest[..8]
-                .try_into()
-                .expect("SHA-256 prefix has eight bytes"),
-        ) & (AVG_CHUNK_SIZE as u64 - 1)
-    })
+fn gear_table() -> &'static [u16; 256] {
+    // Truncating the SHA-256 prefix and each shift to u16 implements the
+    // original Gear mask (AVG_CHUNK_SIZE - 1) without masking every byte.
+    const _: () = assert!(AVG_CHUNK_SIZE == 1 << u16::BITS);
+    static TABLE: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|value| {
+            let digest = Sha256::new()
+                .chain_update(b"Mosaic-Gear-v1/")
+                .chain_update([7, value as u8])
+                .finalize();
+            u16::from_be_bytes([digest[6], digest[7]])
+        })
+    });
+    &TABLE
 }
 
 fn entropy(data: &[u8]) -> f64 {
@@ -336,28 +351,44 @@ fn entropy(data: &[u8]) -> f64 {
 }
 
 fn delta4(data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len());
-    for (index, &byte) in data.iter().enumerate() {
-        output.push(if index < 4 {
-            byte
-        } else {
-            byte.wrapping_sub(data[index - 4])
-        });
+    let mut output = data.to_vec();
+    for (byte, &previous) in output.iter_mut().skip(4).zip(data) {
+        *byte = byte.wrapping_sub(previous);
     }
     output
 }
 
-fn inverse_delta4(data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len());
-    for (index, &byte) in data.iter().enumerate() {
-        let value = if index < 4 {
-            byte
-        } else {
-            byte.wrapping_add(output[index - 4])
-        };
-        output.push(value);
+fn inverse_delta4(data: &mut [u8]) {
+    for index in 4..data.len() {
+        data[index] = data[index].wrapping_add(data[index - 4]);
     }
-    output
+}
+
+// A nearly uniform byte histogram can hide four correlated channels.
+// Bound the probe independently of record size. An unrepresentative sample
+// only costs an extra compression trial or misses a possible improvement.
+fn promising_delta4(data: &[u8]) -> bool {
+    const SPAN: usize = 128;
+    if data.len() < 4 * SPAN + 4 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0;
+    for part in 0..4 {
+        let start = part * (data.len() - SPAN - 4) / 3;
+        let sample = &data[start..start + SPAN + 4];
+        for (&next, &prev) in sample[4..].iter().zip(sample) {
+            let slot = &mut seen[usize::from(next.wrapping_sub(prev))];
+            if !*slot {
+                *slot = true;
+                distinct += 1;
+                if distinct > 96 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn choose_lane(data: &[u8]) -> (Lane, Option<Vec<u8>>) {
@@ -405,10 +436,18 @@ fn compress_for_lane(
             )
             .map_err(|_| Error::Codec("zstd encode failed"))?,
         ),
-        Lane::HighEntropy => (
-            Codec::Zstd,
-            zstd::bulk::compress(data, 1).map_err(|_| Error::Codec("zstd encode failed"))?,
-        ),
+        Lane::HighEntropy => {
+            let plain =
+                zstd::bulk::compress(data, 1).map_err(|_| Error::Codec("zstd encode failed"))?;
+            if promising_delta4(data) {
+                let delta = zstd::bulk::compress(&delta4(data), 1)
+                    .map_err(|_| Error::Codec("delta4 zstd encode failed"))?;
+                if delta.len() < plain.len() && delta.len() < data.len() {
+                    return Ok((Codec::Delta4Zstd, delta));
+                }
+            }
+            (Codec::Zstd, plain)
+        }
     };
     // Record headers are part of both exact encoded sizes. Ties select raw.
     let encoded_size = RECORD_SIZE
@@ -444,6 +483,43 @@ impl DedupWindow {
         }
     }
 
+    // An inserted header can shift the first natural boundary by exactly the
+    // header length. Only consider a bounded set of recent, whole chunks.
+    // The normal digest index and byte check still decide every reference.
+    fn prefix_len(&self, chunk: &[u8], offset: u64) -> usize {
+        const MAX_PREFIX: usize = 4096;
+        let mut best = MAX_PREFIX + 1;
+        for entry in self.ordered.iter().rev().take(32) {
+            let len = entry.data.len();
+            if len < MIN_CHUNK_SIZE || len > chunk.len() {
+                continue;
+            }
+            let prefix = chunk.len() - len;
+            if prefix < best
+                && offset - entry.offset + prefix as u64 <= DEDUP_WINDOW_SIZE as u64
+                && chunk[prefix..prefix + 16] == entry.data[..16]
+                && chunk[prefix..] == *entry.data
+            {
+                if prefix == 0 {
+                    return 0;
+                }
+                best = prefix;
+            }
+        }
+        if best > MAX_PREFIX {
+            return 0;
+        }
+        // The entire chunk may still be in the 8 MiB index even when it
+        // predates the short suffix search. Prefer its single reference.
+        let digest: [u8; 32] = Sha256::digest(chunk).into();
+        if self.latest.get(&digest).is_some_and(|entry| {
+            offset - entry.offset <= DEDUP_WINDOW_SIZE as u64 && chunk == entry.data.as_ref()
+        }) {
+            return 0;
+        }
+        best
+    }
+
     fn prepare(&mut self, chunk: Vec<u8>, offset: u64) -> PreparedRecord {
         while self
             .ordered
@@ -461,10 +537,15 @@ impl DedupWindow {
         }
 
         let digest: [u8; 32] = Sha256::digest(&chunk).into();
-        let duplicate = self.latest.get(&digest).and_then(|entry| {
-            (entry.data.as_ref() == chunk.as_slice()).then_some(offset - entry.offset)
-        });
-        let data: Arc<[u8]> = chunk.into();
+        let duplicate = self
+            .latest
+            .get(&digest)
+            .filter(|entry| entry.data.as_ref() == chunk.as_slice());
+        let distance = duplicate.map(|entry| offset - entry.offset);
+        let data = match duplicate {
+            Some(entry) => Arc::clone(&entry.data),
+            None => Arc::<[u8]>::from(chunk),
+        };
         let entry = DedupEntry {
             digest,
             offset,
@@ -473,7 +554,7 @@ impl DedupWindow {
         self.latest.insert(digest, entry.clone());
         self.ordered.push_back(entry);
 
-        match duplicate {
+        match distance {
             None => PreparedRecord::Data { data },
             Some(distance) => PreparedRecord::Reference {
                 raw_len: data.len() as u32,
@@ -537,20 +618,37 @@ fn write_header(writer: &mut impl Write) -> Result<()> {
 /// envelope, so file-oriented callers should publish through a temporary file.
 pub fn encode<R: Read, W: Write>(
     reader: R,
-    mut writer: W,
+    writer: W,
     options: EncodeOptions,
 ) -> Result<StreamStats> {
+    encode_with_cuts(reader, writer, options, &[])
+}
+
+fn encode_with_cuts<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    options: EncodeOptions,
+    cuts: &[u64],
+) -> Result<StreamStats> {
     validate_encode_options(options)?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads)
-        .build()
-        .map_err(|_| Error::InvalidOptions("could not construct worker pool"))?;
+    let pool = if options.threads == 1 {
+        None
+    } else {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(options.threads)
+                .build()
+                .map_err(|_| Error::InvalidOptions("could not construct worker pool"))?,
+        )
+    };
     write_header(&mut writer)?;
     let mut encoded_bytes = HEADER_SIZE as u64;
     let mut stats = StreamStats::default();
     let mut original_hash = Sha256::new();
     let mut dedup = DedupWindow::new();
-    let mut chunker = GearChunker::new(reader);
+    // Read at most one byte beyond the ceiling to distinguish EOF from overflow.
+    let mut chunker =
+        GearChunker::new(reader.take(options.max_input_bytes.saturating_add(1)), cuts);
     let mut pending = None;
     let mut original_offset = 0_u64;
 
@@ -572,8 +670,12 @@ pub fn encode<R: Read, W: Write>(
             segment_size += chunk.len();
             chunks.push(chunk);
         }
-        if chunks.len() > MAX_RECORDS_PER_SEGMENT {
-            return Err(Error::Codec("CDC produced too many records in one segment"));
+        let next_original_bytes = stats
+            .original_bytes
+            .checked_add(segment_size as u64)
+            .ok_or(Error::Codec("decoded byte count overflows"))?;
+        if next_original_bytes > options.max_input_bytes {
+            return Err(Error::InvalidOptions("encode input byte limit is exceeded"));
         }
         let mut segment_hasher = Sha256::new();
         for chunk in &chunks {
@@ -581,25 +683,43 @@ pub fn encode<R: Read, W: Write>(
             original_hash.update(chunk);
         }
         let segment_hash: [u8; 32] = segment_hasher.finalize().into();
-        let mut offset = original_offset;
-        let prepared: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
-                let record = dedup.prepare(chunk, offset);
-                offset += u64::from(match &record {
-                    PreparedRecord::Data { data } => data.len() as u32,
-                    PreparedRecord::Reference { raw_len, .. } => *raw_len,
-                });
-                record
-            })
-            .collect();
-        original_offset = offset;
-        let records: Vec<EncodedRecord> = pool.install(|| {
-            prepared
-                .par_iter()
+        let mut prepared = Vec::with_capacity(chunks.len());
+        for mut chunk in chunks {
+            // Even cuts start files, odd cuts end them. At most three extra
+            // boundaries per >=64 KiB file (including the optional prefix)
+            // plus Gear's 16 KiB minimum fit in 1,024 records per 8 MiB.
+            if !cuts.is_empty()
+                && cuts
+                    .binary_search(&original_offset)
+                    .is_ok_and(|i| i % 2 == 0)
+            {
+                let prefix = dedup.prefix_len(&chunk, original_offset);
+                if prefix != 0 {
+                    let body = chunk.split_off(prefix);
+                    prepared.push(dedup.prepare(chunk, original_offset));
+                    original_offset += prefix as u64;
+                    chunk = body;
+                }
+            }
+            let len = chunk.len();
+            prepared.push(dedup.prepare(chunk, original_offset));
+            original_offset += len as u64;
+        }
+        if prepared.len() > MAX_RECORDS_PER_SEGMENT {
+            return Err(Error::Codec("file boundaries exceed the record limit"));
+        }
+        let records = match &pool {
+            Some(pool) => pool.install(|| {
+                prepared
+                    .par_iter()
+                    .map(encode_record)
+                    .collect::<Result<Vec<_>>>()
+            })?,
+            None => prepared
+                .iter()
                 .map(encode_record)
-                .collect::<Result<Vec<_>>>()
-        })?;
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let payload_len: usize = records
             .iter()
@@ -616,13 +736,6 @@ pub fn encode<R: Read, W: Write>(
             .records
             .checked_add(records.len() as u64)
             .ok_or(Error::Codec("record count overflows"))?;
-        let next_original_bytes = stats
-            .original_bytes
-            .checked_add(segment_size as u64)
-            .ok_or(Error::Codec("decoded byte count overflows"))?;
-        if next_original_bytes > options.max_input_bytes {
-            return Err(Error::InvalidOptions("encode input byte limit is exceeded"));
-        }
         let segment_encoded = 4 + SEGMENT_HEADER_REST + records.len() * RECORD_SIZE + payload_len;
         let next_encoded_bytes = encoded_bytes
             .checked_add(segment_encoded as u64)
@@ -736,11 +849,11 @@ impl DecodeHistory {
     }
 }
 
-fn decode_payload(codec: Codec, payload: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+fn decode_payload(codec: Codec, payload: Vec<u8>, raw_len: usize) -> Result<Vec<u8>> {
     let output = match codec {
-        Codec::Raw => payload.to_vec(),
+        Codec::Raw => payload,
         Codec::Lzma2 => {
-            let cursor = Cursor::new(payload);
+            let cursor = Cursor::new(&payload);
             let reader = Lzma2Reader::new(cursor, LZMA2_DICT_SIZE, None);
             let mut limited = reader.take(raw_len as u64 + 1);
             let mut decoded = Vec::with_capacity(raw_len.min(MAX_CHUNK_SIZE));
@@ -754,13 +867,12 @@ fn decode_payload(codec: Codec, payload: &[u8], raw_len: usize) -> Result<Vec<u8
             decoded
         }
         Codec::Delta4Zstd | Codec::Zstd => {
-            let decoded = zstd::bulk::decompress(payload, raw_len + 1)
+            let mut decoded = zstd::bulk::decompress(&payload, raw_len + 1)
                 .map_err(|_| Error::InvalidFormat("zstd payload is malformed"))?;
             if codec == Codec::Delta4Zstd {
-                inverse_delta4(&decoded)
-            } else {
-                decoded
+                inverse_delta4(&mut decoded);
             }
+            decoded
         }
     };
     if output.len() != raw_len {
@@ -959,7 +1071,7 @@ pub fn decode_with_options<R: Read, W: Write>(
                 let mut payload = vec![0_u8; descriptor.value as usize];
                 read_exact_format(&mut reader, &mut payload, "record payload is truncated")?;
                 let decoded =
-                    decode_payload(descriptor.codec, &payload, descriptor.raw_len as usize)?;
+                    decode_payload(descriptor.codec, payload, descriptor.raw_len as usize)?;
                 match descriptor.codec {
                     Codec::Raw => stats.raw_records += 1,
                     Codec::Lzma2 => stats.lzma2_records += 1,
@@ -1070,6 +1182,30 @@ mod tests {
         assert_eq!(output, input);
         assert_eq!(decoded.original_bytes, input.len() as u64);
         Ok(())
+    }
+
+    #[test]
+    fn shifted_reuse_requires_an_exact_recent_body_and_prefers_whole_records() {
+        let mut history = DedupWindow::new();
+        let body = vec![1; MIN_CHUNK_SIZE];
+        let mut shifted = vec![2; 4096];
+        shifted.extend_from_slice(&body);
+        history.prepare(body.clone(), 0);
+        let last = DEDUP_WINDOW_SIZE as u64 - 4096;
+        assert_eq!(history.prefix_len(&shifted, last), 4096);
+        assert_eq!(history.prefix_len(&shifted, last + 1), 0);
+        shifted.insert(0, 2);
+        assert_eq!(history.prefix_len(&shifted, 65536), 0);
+        shifted.remove(0);
+        *shifted.last_mut().unwrap() = 9;
+        assert_eq!(history.prefix_len(&shifted, 65536), 0);
+        *shifted.last_mut().unwrap() = 1;
+        history.prepare(shifted.clone(), 65536);
+        for index in 0..32 {
+            history.prepare(vec![index], 100_000 + u64::from(index));
+        }
+        history.prepare(body, 131072);
+        assert_eq!(history.prefix_len(&shifted, 196608), 0);
     }
 
     #[test]
@@ -1185,6 +1321,75 @@ mod tests {
     }
 
     #[test]
+    fn gear_matches_bytewise_scanner_across_fragmented_reads() -> Result<()> {
+        struct Fragments<'a> {
+            input: &'a [u8],
+            limit: usize,
+        }
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = buf.len().min(self.limit);
+                self.input.read(&mut buf[..count])
+            }
+        }
+
+        let mut input = vec![0; MAX_CHUNK_SIZE];
+        let mut state = 0x4d4f_5341_4943_u64;
+        input.extend((0..2 * MAX_CHUNK_SIZE).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        }));
+
+        // The original scanner advances once per byte starting at the minimum.
+        let table: [u64; 256] = std::array::from_fn(|value| {
+            let digest =
+                Sha256::digest([b"Mosaic-Gear-v1/".as_slice(), &[7, value as u8]].concat());
+            u64::from_be_bytes(digest[..8].try_into().unwrap()) & (AVG_CHUNK_SIZE as u64 - 1)
+        });
+        let mut fingerprint = 0_u64;
+        let mut start = 0;
+        let mut ends = Vec::new();
+        for (index, &byte) in input.iter().enumerate() {
+            let size = index + 1 - start;
+            if size >= MIN_CHUNK_SIZE {
+                fingerprint =
+                    ((fingerprint << 1) ^ table[usize::from(byte)]) & (AVG_CHUNK_SIZE as u64 - 1);
+                if fingerprint == 0 || size == MAX_CHUNK_SIZE {
+                    start = index + 1;
+                    ends.push(start);
+                    fingerprint = 0;
+                }
+            }
+        }
+        if start != input.len() {
+            ends.push(input.len());
+        }
+        assert_eq!(ends[0], MAX_CHUNK_SIZE);
+        assert!(ends.len() > 3);
+        for limit in [1, 53, MIN_CHUNK_SIZE - 1, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE] {
+            let mut chunker = GearChunker::new(
+                Fragments {
+                    input: &input,
+                    limit,
+                },
+                &[],
+            );
+            let mut start = 0;
+            for &end in &ends {
+                let chunk = chunker.next_chunk()?.expect("missing chunk");
+                assert_eq!(chunk.len(), end - start, "limit={limit} start={start}");
+                assert!(chunk == input[start..end], "limit={limit} start={start}");
+                start = end;
+            }
+            assert!(chunker.next_chunk()?.is_none());
+            assert!(chunker.next_chunk()?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gear_boundaries_match_the_python_mosaic_gear_v1_reference() -> Result<()> {
         let data: Vec<u8> = (0..2 * 1024 * 1024_usize)
             .map(|index| {
@@ -1193,7 +1398,7 @@ mod tests {
                     ^ (index.wrapping_mul(index) >> 13)) as u8
             })
             .collect();
-        let mut chunker = GearChunker::new(data.as_slice());
+        let mut chunker = GearChunker::new(data.as_slice(), &[]);
         let mut sizes = Vec::new();
         while let Some(chunk) = chunker.next_chunk()? {
             sizes.push(chunk.len());
@@ -1206,6 +1411,27 @@ mod tests {
                 67_099, 20_109, 39_179, 18_524, 62_764, 16_592, 33_839, 141_807, 127_800, 80_201,
                 52_938, 64_846, 19_282,
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_limit_reads_just_one_extra_byte_and_never_compresses_oversize_input() -> Result<()> {
+        let mut input = Cursor::new(vec![0u8; MAX_CHUNK_SIZE]);
+        let mut output = Vec::new();
+        let options = EncodeOptions {
+            threads: 1,
+            max_input_bytes: 37,
+        };
+        assert!(matches!(
+            encode(&mut input, &mut output, options),
+            Err(Error::InvalidOptions(_))
+        ));
+        assert_eq!(input.position(), 38);
+        assert_eq!(output.len(), HEADER_SIZE);
+        assert_eq!(
+            encode(&[0u8; 37][..], io::sink(), options)?.original_bytes,
+            37
         );
         Ok(())
     }
@@ -1226,6 +1452,53 @@ mod tests {
         assert_eq!(choose_lane(&standard).0, Lane::Standard);
         assert_eq!(choose_lane(&delta).0, Lane::Delta4);
         assert_eq!(choose_lane(&high).0, Lane::HighEntropy);
+    }
+
+    #[test]
+    fn uniform_bytes_with_predictable_deltas_win_on_exact_size() -> Result<()> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let deltas: Vec<u8> = (0..128 * 1024 + 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state as u8 & 7).wrapping_sub(3)
+            })
+            .collect();
+        let mut samples = deltas.clone();
+        inverse_delta4(&mut samples);
+        assert_eq!(delta4(&samples), deltas);
+        let (lane, _) = choose_lane(&samples);
+        assert_eq!(lane, Lane::HighEntropy);
+        let (codec, payload) = compress_for_lane(&samples, lane, None)?;
+        assert_eq!(codec, Codec::Delta4Zstd);
+        assert!(payload.len() < zstd::bulk::compress(&samples, 1)?.len() / 2);
+        assert_eq!(decode_payload(codec, payload, samples.len())?, samples);
+        Ok(())
+    }
+
+    #[test]
+    fn misleading_delta_probe_never_increases_encoded_size() -> Result<()> {
+        let mut data: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        // Each probe sees constant bytes. A long repeated block in the
+        // unsampled regions also compresses well without a transform.
+        for part in 0..4 {
+            let start = part * (data.len() - 132) / 3;
+            data[start..start + 132].fill(0);
+        }
+        assert!(promising_delta4(&data));
+        let (codec, payload) = compress_for_lane(&data, Lane::HighEntropy, None)?;
+        assert!(payload.len() <= zstd::bulk::compress(&data, 1)?.len().min(data.len()));
+        assert_eq!(decode_payload(codec, payload, data.len())?, data);
+        for size in 0..=520 {
+            let mut transformed = delta4(&data[..size]);
+            inverse_delta4(&mut transformed);
+            assert_eq!(transformed, data[..size]);
+            if size < 516 {
+                assert!(!promising_delta4(&data[..size]));
+            }
+        }
+        Ok(())
     }
 
     #[test]

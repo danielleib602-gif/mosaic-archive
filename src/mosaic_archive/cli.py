@@ -46,9 +46,24 @@ from mosaic_archive.native_preview import (
     DEFAULT_MAX_SEGMENTS as NATIVE_DEFAULT_MAX_SEGMENTS,
 )
 from mosaic_archive.native_preview import (
+    DEFAULT_MAX_TREE_ENTRIES as NATIVE_DEFAULT_MAX_TREE_ENTRIES,
+)
+from mosaic_archive.native_preview import (
+    DEFAULT_MAX_TREE_MANIFEST_BYTES as NATIVE_DEFAULT_MAX_TREE_MANIFEST_BYTES,
+)
+from mosaic_archive.native_preview import (
+    DEFAULT_MAX_TREE_PATH_BYTES as NATIVE_DEFAULT_MAX_TREE_PATH_BYTES,
+)
+from mosaic_archive.native_preview import (
+    DEFAULT_MAX_TREE_TOTAL_FILE_BYTES as NATIVE_DEFAULT_MAX_TREE_TOTAL_FILE_BYTES,
+)
+from mosaic_archive.native_preview import (
     decode_native_preview_file,
+    decode_native_preview_tree,
     encode_native_preview_file,
+    encode_native_preview_tree,
     inspect_native_preview_file,
+    inspect_native_preview_tree,
 )
 from mosaic_archive.release_readiness import evaluate_release_readiness
 from mosaic_archive.resource_limits import (
@@ -63,6 +78,9 @@ _NATIVE_PREVIEW_COMMANDS = frozenset(
         "encode-native-preview",
         "decode-native-preview",
         "inspect-native-preview",
+        "encode-native-preview-tree",
+        "decode-native-preview-tree",
+        "inspect-native-preview-tree",
     }
 )
 _LEGACY_COMMANDS = frozenset(
@@ -145,6 +163,34 @@ def _add_native_decode_limit_options(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=NATIVE_DEFAULT_KDF_LOG_N,
         help="maximum accepted scrypt log2(N), from 14 to 18 (default: 17)",
+    )
+
+
+def _add_native_tree_limit_options(parser: argparse.ArgumentParser) -> None:
+    _add_native_decode_limit_options(parser)
+    parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=NATIVE_DEFAULT_MAX_TREE_ENTRIES,
+        help="maximum files and directories in the tree (default: 100000)",
+    )
+    parser.add_argument(
+        "--max-manifest-bytes",
+        type=int,
+        default=NATIVE_DEFAULT_MAX_TREE_MANIFEST_BYTES,
+        help="maximum canonical manifest size (default: 64 MiB)",
+    )
+    parser.add_argument(
+        "--max-path-bytes",
+        type=int,
+        default=NATIVE_DEFAULT_MAX_TREE_PATH_BYTES,
+        help="maximum UTF-8 bytes in one relative path (default: 4096)",
+    )
+    parser.add_argument(
+        "--max-total-file-bytes",
+        type=int,
+        default=NATIVE_DEFAULT_MAX_TREE_TOTAL_FILE_BYTES,
+        help="maximum sum of restored file bytes (default: 8 GiB)",
     )
 
 
@@ -376,6 +422,56 @@ def build_parser() -> argparse.ArgumentParser:
     _add_native_decode_limit_options(native_inspect_parser)
     native_inspect_parser.add_argument("--json", action="store_true")
 
+    native_tree_encode_parser = subparsers.add_parser(
+        "encode-native-preview-tree",
+        help="encode a directory tree with the non-stable authenticated M7A0/M7T0 preview",
+        allow_abbrev=False,
+    )
+    native_tree_encode_parser.add_argument("input", type=Path)
+    native_tree_encode_parser.add_argument("output", type=Path)
+    _add_native_password_options(native_tree_encode_parser)
+    native_tree_encode_parser.add_argument("--threads", type=int, default=1)
+    native_tree_encode_parser.add_argument(
+        "--kdf-log-n", type=int, default=NATIVE_DEFAULT_KDF_LOG_N
+    )
+    native_tree_encode_parser.add_argument(
+        "--max-input-bytes", type=int, default=NATIVE_DEFAULT_MAX_INPUT_BYTES
+    )
+    native_tree_encode_parser.add_argument(
+        "--max-entries", type=int, default=NATIVE_DEFAULT_MAX_TREE_ENTRIES
+    )
+    native_tree_encode_parser.add_argument(
+        "--max-manifest-bytes", type=int, default=NATIVE_DEFAULT_MAX_TREE_MANIFEST_BYTES
+    )
+    native_tree_encode_parser.add_argument(
+        "--max-path-bytes", type=int, default=NATIVE_DEFAULT_MAX_TREE_PATH_BYTES
+    )
+    native_tree_encode_parser.add_argument(
+        "--max-total-file-bytes", type=int, default=NATIVE_DEFAULT_MAX_TREE_TOTAL_FILE_BYTES
+    )
+    native_tree_encode_parser.add_argument("--json", action="store_true")
+
+    native_tree_decode_parser = subparsers.add_parser(
+        "decode-native-preview-tree",
+        help="authenticate and restore an M7A0/M7T0 preview into a new directory",
+        allow_abbrev=False,
+    )
+    native_tree_decode_parser.add_argument("archive", type=Path)
+    native_tree_decode_parser.add_argument("output", type=Path)
+    _add_native_password_options(native_tree_decode_parser)
+    _add_native_tree_limit_options(native_tree_decode_parser)
+    native_tree_decode_parser.add_argument("--json", action="store_true")
+
+    native_tree_inspect_parser = subparsers.add_parser(
+        "inspect-native-preview-tree",
+        help="fully authenticate and verify an M7A0/M7T0 tree archive",
+        allow_abbrev=False,
+    )
+    native_tree_inspect_parser.add_argument("archive", type=Path)
+    _add_native_password_options(native_tree_inspect_parser)
+    _add_native_tree_limit_options(native_tree_inspect_parser)
+    native_tree_inspect_parser.add_argument("--json", action="store_true")
+
     benchmark_parser = subparsers.add_parser(
         "benchmark", help="measure an encode/decode round trip"
     )
@@ -538,6 +634,54 @@ def _run(arguments: argparse.Namespace) -> None:
             max_archive_bytes=arguments.max_archive_bytes,
             max_data_records=arguments.max_data_records,
             max_kdf_log_n=arguments.max_kdf_log_n,
+        )
+    elif arguments.command == "encode-native-preview-tree":
+        result = encode_native_preview_tree(
+            arguments.input,
+            arguments.output,
+            password,
+            threads=arguments.threads,
+            kdf_log_n=arguments.kdf_log_n,
+            max_input_bytes=arguments.max_input_bytes,
+            max_entries=arguments.max_entries,
+            max_manifest_bytes=arguments.max_manifest_bytes,
+            max_path_bytes=arguments.max_path_bytes,
+            max_total_file_bytes=arguments.max_total_file_bytes,
+        )
+    elif arguments.command == "decode-native-preview-tree":
+        result = decode_native_preview_tree(
+            arguments.archive,
+            arguments.output,
+            password,
+            max_output_bytes=arguments.max_output_bytes,
+            max_encoded_bytes=arguments.max_encoded_bytes,
+            max_segments=arguments.max_segments,
+            max_records=arguments.max_records,
+            max_expansion_ratio=arguments.max_expansion_ratio,
+            max_archive_bytes=arguments.max_archive_bytes,
+            max_data_records=arguments.max_data_records,
+            max_kdf_log_n=arguments.max_kdf_log_n,
+            max_entries=arguments.max_entries,
+            max_manifest_bytes=arguments.max_manifest_bytes,
+            max_path_bytes=arguments.max_path_bytes,
+            max_total_file_bytes=arguments.max_total_file_bytes,
+        )
+    elif arguments.command == "inspect-native-preview-tree":
+        result = inspect_native_preview_tree(
+            arguments.archive,
+            password,
+            max_output_bytes=arguments.max_output_bytes,
+            max_encoded_bytes=arguments.max_encoded_bytes,
+            max_segments=arguments.max_segments,
+            max_records=arguments.max_records,
+            max_expansion_ratio=arguments.max_expansion_ratio,
+            max_archive_bytes=arguments.max_archive_bytes,
+            max_data_records=arguments.max_data_records,
+            max_kdf_log_n=arguments.max_kdf_log_n,
+            max_entries=arguments.max_entries,
+            max_manifest_bytes=arguments.max_manifest_bytes,
+            max_path_bytes=arguments.max_path_bytes,
+            max_total_file_bytes=arguments.max_total_file_bytes,
         )
     elif arguments.command == "benchmark":
         result = benchmark_path(

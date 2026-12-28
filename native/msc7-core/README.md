@@ -1,25 +1,25 @@
 # MSC7 native laboratory
 
-This crate implements two deliberately non-stable native previews:
+This crate implements three experimental layers.
 
 - `M7R0` is the deterministic compression-core envelope. By itself it is not
   encrypted or authenticated.
 - `M7A0` streams that exact `M7R0` envelope through bounded scrypt and
   ChaCha20-Poly1305 authenticated records plus a mandatory transcript footer.
 
-Neither identifier is the stable MSC7 format, a compatibility fixture, binding
-competitive evidence, or a release-ready archive. The crate currently handles
-one byte stream or regular file, not a file tree. It does not alter MSC1–MSC6 or
-the MSC6 default writer. A separate private ABI3 crate exposes only the
-authenticated regular-file API through explicit Python preview commands.
+- `M7T0` carries a directory manifest, files and their digests through that
+  pipeline. [Tree commands and limits](../../docs/MSC7_AUTH_PREVIEW.md)
+  apply to both the Rust CLI and the private Python ABI3 extension.
+
+All three layers are non-stable. MSC6 remains the default writer.
 
 The stream uses Mosaic Gear CDC (16/64/256 KiB), an 8 MiB backward SHA-256
 deduplication window, deterministic feature routing, and ordered 8 MiB
 segments. Standard records use tuned raw LZMA2 (preset 3 with a 256 KiB
 dictionary), delta records use delta4 plus zstd level 5, and high-entropy
-records use zstd level 1. A candidate is retained only when its complete
-16-byte record is smaller than the corresponding complete raw record; ties
-fall back to raw.
+records use zstd level 1 with a bounded optional delta4 trial at level 1.
+Compressed payloads must beat raw bytes including the same 16-byte descriptor.
+See the [algorithm and local benchmarks](../../docs/MSC7_CORE_PREVIEW.md).
 
 ```text
 cargo run --release -p mosaic-msc7-core --bin mosaic-msc7-lab -- encode --threads 8 input.bin output.m7r0

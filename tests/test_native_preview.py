@@ -33,6 +33,19 @@ EXPECTED_STATS = {
     "inner_ratio": 0.78125,
     "archive_ratio": 2.125,
 }
+EXPECTED_TREE_STATS = {
+    **EXPECTED_STATS,
+    "archive_kind": "tree",
+    "tree_format": "M7T0",
+    "original_size": 8,
+    "file_count": 2,
+    "directory_count": 1,
+    "manifest_size": 64,
+    "inner_encoded_size": 12,
+    "archive_size": 24,
+    "inner_ratio": 1.5,
+    "archive_ratio": 3.0,
+}
 
 
 class _BackendAuthenticationError(Exception):
@@ -54,7 +67,7 @@ class _BackendCodecError(Exception):
 def _fake_backend(*, result: dict[str, object] | None = None) -> SimpleNamespace:
     value = dict(EXPECTED_STATS if result is None else result)
     return SimpleNamespace(
-        BINDING_API_VERSION=1,
+        BINDING_API_VERSION=2,
         AuthenticationError=_BackendAuthenticationError,
         FormatError=_BackendFormatError,
         OptionsError=_BackendOptionsError,
@@ -62,6 +75,9 @@ def _fake_backend(*, result: dict[str, object] | None = None) -> SimpleNamespace
         encode_file=Mock(return_value=value),
         decode_file=Mock(return_value=value),
         inspect_file=Mock(return_value=value),
+        encode_tree=Mock(return_value=dict(EXPECTED_TREE_STATS)),
+        decode_tree=Mock(return_value=dict(EXPECTED_TREE_STATS)),
+        inspect_tree=Mock(return_value=dict(EXPECTED_TREE_STATS)),
     )
 
 
@@ -201,7 +217,7 @@ class NativePreviewFacadeTests(unittest.TestCase):
     def test_incompatible_backend_is_rejected_before_native_code_runs(self) -> None:
         native_preview = _module()
         backend = _fake_backend()
-        backend.BINDING_API_VERSION = 2
+        backend.BINDING_API_VERSION = 3
 
         with (
             patch.object(native_preview, "_backend", backend),
@@ -215,6 +231,7 @@ class NativePreviewFacadeTests(unittest.TestCase):
         native_preview = _module()
         for field, replacement in (
             ("inspect_file", None),
+            ("inspect_tree", None),
             ("AuthenticationError", object()),
         ):
             backend = _fake_backend()
@@ -229,6 +246,110 @@ class NativePreviewFacadeTests(unittest.TestCase):
 
             backend.encode_file.assert_not_called()
             backend.decode_file.assert_not_called()
+
+    def test_tree_encode_returns_typed_stats_and_forwards_limits(self) -> None:
+        native_preview = _module()
+        result = dict(EXPECTED_TREE_STATS)
+        result["hash_verified"] = False
+        backend = _fake_backend()
+        backend.encode_tree.return_value = result
+
+        with patch.object(native_preview, "_backend", backend):
+            stats = native_preview.encode_native_preview_tree(
+                Path("project"), Path("project.m7a"), "päss🔐", threads=4, kdf_log_n=14
+            )
+
+        self.assertIsInstance(stats, native_preview.NativeTreePreviewStats)
+        self.assertEqual(dataclasses.asdict(stats), result)
+        backend.encode_tree.assert_called_once_with(
+            "project",
+            "project.m7a",
+            "päss🔐".encode(),
+            threads=4,
+            kdf_log_n=14,
+            max_input_bytes=8 * 1024**3,
+            max_entries=100_000,
+            max_manifest_bytes=64 * 1024**2,
+            max_path_bytes=4096,
+            max_total_file_bytes=8 * 1024**3,
+        )
+
+    def test_tree_decode_and_inspect_forward_authenticated_and_tree_limits(self) -> None:
+        native_preview = _module()
+        backend = _fake_backend()
+
+        with patch.object(native_preview, "_backend", backend):
+            decoded = native_preview.decode_native_preview_tree(
+                "tree.m7a",
+                "restored",
+                b"pw\x00",
+                max_output_bytes=1,
+                max_entries=2,
+                max_manifest_bytes=32,
+                max_path_bytes=12,
+                max_total_file_bytes=64,
+            )
+            inspected = native_preview.inspect_native_preview_tree(
+                "tree.m7a", "pw", max_archive_bytes=99, max_data_records=3
+            )
+
+        self.assertTrue(decoded.hash_verified)
+        self.assertTrue(inspected.hash_verified)
+        backend.decode_tree.assert_called_once_with(
+            "tree.m7a",
+            "restored",
+            b"pw\x00",
+            max_output_bytes=1,
+            max_encoded_bytes=8 * 1024**3 + 16 * 1024**2,
+            max_segments=131_072,
+            max_records=2_000_000,
+            max_expansion_ratio=16_384,
+            max_archive_bytes=8 * 1024**3 + 80 * 1024**2,
+            max_data_records=1_000_000,
+            max_kdf_log_n=17,
+            max_entries=2,
+            max_manifest_bytes=32,
+            max_path_bytes=12,
+            max_total_file_bytes=64,
+        )
+        backend.inspect_tree.assert_called_once_with(
+            "tree.m7a",
+            b"pw",
+            max_output_bytes=8 * 1024**3,
+            max_encoded_bytes=8 * 1024**3 + 16 * 1024**2,
+            max_segments=131_072,
+            max_records=2_000_000,
+            max_expansion_ratio=16_384,
+            max_archive_bytes=99,
+            max_data_records=3,
+            max_kdf_log_n=17,
+            max_entries=100_000,
+            max_manifest_bytes=64 * 1024**2,
+            max_path_bytes=4096,
+            max_total_file_bytes=8 * 1024**3,
+        )
+
+    def test_invalid_tree_limits_fail_before_native_backend_entry(self) -> None:
+        native_preview = _module()
+        backend = _fake_backend()
+
+        with patch.object(native_preview, "_backend", backend):
+            with self.assertRaisesRegex(ValueError, "max_entries"):
+                native_preview.encode_native_preview_tree(
+                    "project", "project.m7a", "password", max_entries=0
+                )
+            with self.assertRaisesRegex(ValueError, "max_manifest_bytes"):
+                native_preview.inspect_native_preview_tree(
+                    "project.m7a", "password", max_manifest_bytes=15
+                )
+            with self.assertRaisesRegex(ValueError, "max_path_bytes"):
+                native_preview.decode_native_preview_tree(
+                    "project.m7a", "restored", "password", max_path_bytes=0
+                )
+
+        backend.encode_tree.assert_not_called()
+        backend.inspect_tree.assert_not_called()
+        backend.decode_tree.assert_not_called()
 
     def test_backend_errors_are_translated_without_losing_the_cause(self) -> None:
         native_preview = _module()

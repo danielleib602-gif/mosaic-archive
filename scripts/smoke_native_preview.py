@@ -54,11 +54,14 @@ def _smoke_import_api(directory: Path) -> None:
     from mosaic_archive.exceptions import AuthenticationError
     from mosaic_archive.native_preview import (
         decode_native_preview_file,
+        decode_native_preview_tree,
         encode_native_preview_file,
+        encode_native_preview_tree,
         inspect_native_preview_file,
+        inspect_native_preview_tree,
     )
 
-    if _native.BINDING_API_VERSION != 1:
+    if _native.BINDING_API_VERSION != 2:
         raise RuntimeError("unexpected native binding API version")
 
     source = directory / "source-π.bin"
@@ -90,6 +93,25 @@ def _smoke_import_api(directory: Path) -> None:
         raise RuntimeError("wrong password unexpectedly decoded native preview archive")
     if protected.read_bytes() != b"preserve-existing-destination":
         raise RuntimeError("failed decode modified an existing destination")
+
+    tree_source = directory / "tree-source-資料"
+    tree_archive = directory / "tree-archive.m7a"
+    tree_restored = directory / "tree-restored"
+    (tree_source / "nested" / "empty").mkdir(parents=True)
+    tree_payload = _payload()[:8192]
+    (tree_source / "nested" / "one.bin").write_bytes(tree_payload)
+    (tree_source / "two.bin").write_bytes(tree_payload)
+    tree_encoded = encode_native_preview_tree(tree_source, tree_archive, PASSWORD, kdf_log_n=14)
+    tree_inspected = inspect_native_preview_tree(tree_archive, PASSWORD)
+    tree_decoded = decode_native_preview_tree(tree_archive, tree_restored, PASSWORD)
+    if tree_encoded.tree_format != "M7T0" or tree_encoded.file_count != 2:
+        raise RuntimeError("native tree encode returned invalid preview identity or counts")
+    if not tree_inspected.hash_verified or tree_inspected != tree_decoded:
+        raise RuntimeError("native tree inspect/decode did not verify matching statistics")
+    if (tree_restored / "nested" / "one.bin").read_bytes() != tree_payload:
+        raise RuntimeError("native tree round trip changed a file payload")
+    if not (tree_restored / "nested" / "empty").is_dir():
+        raise RuntimeError("native tree round trip lost an empty directory")
 
 
 def _smoke_executable(directory: Path, executable: Path) -> None:
@@ -137,6 +159,45 @@ def _smoke_executable(directory: Path, executable: Path) -> None:
     if restored.read_bytes() != _payload():
         raise RuntimeError("native executable round trip changed the payload")
 
+    tree_source = directory / "cli-tree-source-資料"
+    tree_archive = directory / "cli-tree-archive.m7a"
+    tree_restored = directory / "cli-tree-restored"
+    (tree_source / "empty").mkdir(parents=True)
+    (tree_source / "payload.bin").write_bytes(_payload()[:8192])
+    _run_executable(
+        executable,
+        directory,
+        "encode-native-preview-tree",
+        str(tree_source),
+        str(tree_archive),
+        "--kdf-log-n",
+        "14",
+    )
+    tree_info = json.loads(
+        _run_executable(
+            executable,
+            directory,
+            "inspect-native-preview-tree",
+            str(tree_archive),
+            "--max-kdf-log-n",
+            "17",
+            "--json",
+        )
+    )
+    if tree_info["tree_format"] != "M7T0" or tree_info["file_count"] != 1:
+        raise RuntimeError("native executable tree inspect reported invalid metadata")
+    _run_executable(
+        executable,
+        directory,
+        "decode-native-preview-tree",
+        str(tree_archive),
+        str(tree_restored),
+        "--max-kdf-log-n",
+        "17",
+    )
+    if (tree_restored / "payload.bin").read_bytes() != _payload()[:8192]:
+        raise RuntimeError("native executable tree round trip changed the file payload")
+
     protected.write_bytes(b"preserve-existing-destination")
     failure = subprocess.run(
         [
@@ -169,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         _smoke_import_api(directory)
         if arguments.executable is not None:
             _smoke_executable(directory, arguments.executable.resolve())
-    print("native M7A0 Python preview smoke passed")
+    print("native M7A0/M7T0 Python preview smoke passed")
     return 0
 
 

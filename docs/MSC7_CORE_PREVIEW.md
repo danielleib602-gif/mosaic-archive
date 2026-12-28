@@ -11,7 +11,10 @@ does not change `M7R0` bytes or turn this inner envelope into an authenticator.
 
 ## Pipeline
 
-- Mosaic Gear v1 CDC with the existing 16/64/256 KiB boundaries and table.
+- Mosaic Gear v1 CDC with the existing 16/64/256 KiB parameters and table.
+  The scanner skips the first 16,383 bytes, where no Gear cut is possible.
+  [M7T0](MSC7_AUTH_PREVIEW.md) adds explicit large-file edges and can split
+  a short inserted prefix from an exact match. This can produce shorter records.
 - SHA-256 exact-match deduplication to earlier chunk starts within a bounded
   8 MiB decoded-output window.
 - The deterministic solid-research routing concepts: byte entropy at 7.75 for
@@ -19,11 +22,14 @@ does not change `M7R0` bytes or turn this inner envelope into an authenticator.
   entropy advantage.
 - Standard lane: raw LZMA2 preset 3, tuned to a 256 KiB dictionary.
 - Delta lane: delta4 followed by zstd level 5.
-- High-entropy lane: zstd level 1.
+- High-entropy records use zstd level 1. For records of at least 516 bytes
+  the encoder samples four spans of 128 differences at lag four. At most 96
+  distinct differences trigger a delta4 + zstd level 1 trial. The trial must
+  beat both the plain zstd payload and raw bytes.
 - Exact record-size fallback: compressed and raw candidates both include the
   fixed 16-byte record descriptor; ties use raw.
-- Ordered output from a private Rayon pool. The number of workers changes
-  throughput, not bytes on the wire.
+- A single worker runs inline. Multiple workers use a private Rayon pool
+  with ordered output. Either setting emits identical inner bytes.
 
 Input is consumed as a byte stream. At most 8 MiB of decoded records are
 assembled in a segment before compression and ordered emission. Decode checks
@@ -71,7 +77,52 @@ standard-input aliases are rejected before publication.
 Decode limit options are `--max-output-bytes`, `--max-encoded-bytes`,
 `--max-segments`, `--max-records`, and `--max-expansion-ratio`.
 
-## Current diagnostic
+## Adaptive encoder comparison
+
+The [raw Windows results](../.ecc/benchmarks/msc7-adaptive-core.json)
+compare `62f6cff` and `f407cf6`. Both were built with
+`cargo build --locked --release -p mosaic-msc7-core` in separate worktrees.
+To repeat, run the following from the newer checkout using the two release
+binaries in baseline-first order.
+
+```text
+python scripts/compare_native_core.py OLD_BINARY NEW_BINARY --runs 7 --output comparison.json
+```
+
+The script generates public corpus v2, restores each archive with the opposite
+revision and compares paths, directory entries and file hashes. Authenticated
+tree sizes include the manifest, authentication and padding. The size check
+uses test-only scrypt log₂(N) 14. The writer default remains 17.
+
+| Authenticated tree | Earlier bytes | New bytes |
+| --- | ---: | ---: |
+| Full corpus including manifest | 707,712 | 432,256 |
+| Duplicate and shifted files | 395,392 | 133,248 |
+| Other 12 folders, measured separately | unchanged | unchanged |
+
+The full tree shrank 38.9%. This corpus includes exact and shifted copies.
+Results depend on redundancy, ordering and the 8 MiB window. Extra file cuts
+can cost space on unrelated inputs. The comparison includes dependency
+updates and measures the complete change between revisions.
+
+The following in-memory M7R0 medians use seven alternating process runs per
+build and worker count, excluding disk publication and encryption. The
+script verifies identical inner bytes with one and eight workers and compares
+restored bytes in both directions. Speeds below are MiB/s with one worker.
+
+| Input | Encode before → after | Decode before → after | Encoded bytes before → after |
+| --- | ---: | ---: | ---: |
+| Concatenated public payloads | 40.9 → 42.7 | 160.4 → 167.8 | 702,700 → 702,700 |
+| Random | 195.4 → 228.1 | 441.2 → 509.3 | 8,390,560 → 8,390,560 |
+| Repeated random | 277.0 → 338.4 | 664.2 → 689.8 | 1,162,922 → 1,162,922 |
+| Synthetic four-channel walk | 183.1 → 123.4 | 414.4 → 324.5 | 4,195,504 → 1,673,884 |
+| Integer ramp | 104.7 → 123.6 | 362.9 → 472.6 | 4,191 → 4,191 |
+
+The walk exposes a speed cost for a 60.1% space saving. Eight-worker encode
+was close at 202.5 versus 201.7 MiB/s. Decode still slowed. These local
+diagnostics do not qualify as Competitive Contract results.
+
+## Earlier diagnostic
 
 At implementation commit `c50698e1f8bbf7f482fad31e117783443ef0daa4`, a
 deterministic 64 MiB standard-lane input encodes to 5,145,673 bytes (ratio
@@ -87,7 +138,6 @@ competitive evidence. Raw timings and hashes are in
 
 `M7R0` itself has no AEAD framing or KDF. `M7A0` supplies a non-stable
 authenticated outer composition and now has a path-only private ABI3 Python
-binding. Neither preview has file-tree metadata, stable codec identifiers,
-permanent compatibility fixtures, binding cross-platform attestation, or a
-release claim. Those belong to the later MSC7 format-freeze and qualification
-work, not this compression-core experiment.
+binding. The M7T0 directory stream uses both layers. Stable codec identifiers,
+permanent compatibility fixtures, independent review and cross-platform
+qualification remain open before a format freeze.

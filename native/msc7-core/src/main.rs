@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use mosaic_msc7_core::{
     AuthenticatedDecodeOptions, AuthenticatedEncodeOptions, AuthenticatedStats, DecodeOptions,
-    EncodeOptions, StreamStats, decode, decode_authenticated, decode_authenticated_file,
+    EncodeOptions, StreamStats, TreeDecodeOptions, TreeEncodeOptions, TreeStats, decode,
+    decode_authenticated, decode_authenticated_file, decode_authenticated_tree,
     decode_with_options, encode, encode_authenticated, encode_authenticated_file,
-    inspect_authenticated_file,
+    encode_authenticated_tree, inspect_authenticated_file, inspect_authenticated_tree,
 };
 use same_file::Handle;
 use tempfile::NamedTempFile;
@@ -28,13 +29,20 @@ usage:\n\
                               [--max-input-bytes N] [INPUT|-] OUTPUT\n\
   mosaic-msc7-lab decode-auth --password-env NAME [AUTH LIMIT OPTIONS] [INPUT|-] OUTPUT\n\
   mosaic-msc7-lab inspect-auth --password-env NAME [AUTH LIMIT OPTIONS] [INPUT|-]\n\
+  mosaic-msc7-lab encode-tree-auth --password-env NAME [TREE OPTIONS] SOURCE OUTPUT\n\
+  mosaic-msc7-lab decode-tree-auth --password-env NAME [TREE LIMIT OPTIONS] INPUT DESTINATION\n\
+  mosaic-msc7-lab inspect-tree-auth --password-env NAME [TREE LIMIT OPTIONS] INPUT\n\
   mosaic-msc7-lab benchmark-auth --password-env NAME [--threads N] [INPUT|-]\n\
 LIMIT OPTIONS: --max-output-bytes N --max-encoded-bytes N --max-segments N\n\
                --max-records N --max-expansion-ratio N\n\
 AUTH LIMIT OPTIONS: LIMIT OPTIONS plus --max-archive-bytes N --max-data-records N\n\
                     --max-kdf-log-n N\n\
+TREE OPTIONS: --threads N --kdf-log-n N --max-input-bytes N --max-entries N\n\
+              --max-manifest-bytes N --max-path-bytes N --max-total-file-bytes N\n\
+TREE LIMIT OPTIONS: AUTH LIMIT OPTIONS plus --max-entries N --max-manifest-bytes N\n\
+                    --max-path-bytes N --max-total-file-bytes N\n\
 Authenticated passwords are read only from the named environment variable; literal password\n\
-arguments are not accepted. Authenticated encode/decode OUTPUT must be a file, not '-'."
+arguments are not accepted. Authenticated file and tree outputs must be paths, not '-'."
 }
 
 fn take_required_option(args: &mut Vec<String>, name: &str) -> Result<String, String> {
@@ -221,6 +229,80 @@ fn parse_authenticated_decode_options(
         options.max_kdf_log_n = value as u8;
     }
     Ok(options)
+}
+
+fn parse_tree_encode_options(args: &mut Vec<String>) -> Result<TreeEncodeOptions, String> {
+    let threads = parse_threads(args)?;
+    let kdf_log_n = parse_kdf_log_n(args)?;
+    let max_input_bytes = take_limit(args, "--max-input-bytes")?
+        .unwrap_or_else(|| EncodeOptions::default().max_input_bytes);
+    let mut options = TreeEncodeOptions {
+        authenticated: AuthenticatedEncodeOptions {
+            core: EncodeOptions {
+                threads,
+                max_input_bytes,
+            },
+            kdf_log_n,
+        },
+        ..TreeEncodeOptions::default()
+    };
+    if let Some(value) = take_limit(args, "--max-entries")? {
+        options.max_entries = value
+            .try_into()
+            .map_err(|_| "--max-entries exceeds uint32".to_owned())?;
+    }
+    if let Some(value) = take_limit(args, "--max-manifest-bytes")? {
+        options.max_manifest_bytes = value;
+    }
+    if let Some(value) = take_limit(args, "--max-path-bytes")? {
+        options.max_path_bytes = value
+            .try_into()
+            .map_err(|_| "--max-path-bytes exceeds uint32".to_owned())?;
+    }
+    if let Some(value) = take_limit(args, "--max-total-file-bytes")? {
+        options.max_total_file_bytes = value;
+    }
+    Ok(options)
+}
+
+fn parse_tree_decode_options(args: &mut Vec<String>) -> Result<TreeDecodeOptions, String> {
+    let authenticated = parse_authenticated_decode_options(args)?;
+    let mut options = TreeDecodeOptions {
+        authenticated,
+        ..TreeDecodeOptions::default()
+    };
+    if let Some(value) = take_limit(args, "--max-entries")? {
+        options.max_entries = value
+            .try_into()
+            .map_err(|_| "--max-entries exceeds uint32".to_owned())?;
+    }
+    if let Some(value) = take_limit(args, "--max-manifest-bytes")? {
+        options.max_manifest_bytes = value;
+    }
+    if let Some(value) = take_limit(args, "--max-path-bytes")? {
+        options.max_path_bytes = value
+            .try_into()
+            .map_err(|_| "--max-path-bytes exceeds uint32".to_owned())?;
+    }
+    if let Some(value) = take_limit(args, "--max-total-file-bytes")? {
+        options.max_total_file_bytes = value;
+    }
+    Ok(options)
+}
+
+fn required_tree_paths<'a>(
+    args: &'a [String],
+    command: &str,
+) -> Result<(&'a str, &'a str), String> {
+    let [input, output] = args else {
+        return Err(format!("{command} requires exactly INPUT and OUTPUT paths"));
+    };
+    if input.is_empty() || output.is_empty() || input == "-" || output == "-" {
+        return Err(format!(
+            "{command} accepts paths only; '-' is not supported"
+        ));
+    }
+    Ok((input, output))
 }
 
 fn required_file_paths<'a>(
@@ -456,6 +538,49 @@ fn print_authenticated_inspection(stats: &AuthenticatedStats) {
     println!("authentication_bytes={}", stats.authentication_bytes);
 }
 
+fn print_tree_stats(label: &str, stats: &TreeStats, elapsed_seconds: f64, direction: Direction) {
+    let mib = stats.total_file_bytes as f64 / (1024.0 * 1024.0);
+    let (input_bytes, output_bytes) = match direction {
+        Direction::Encode => (stats.total_file_bytes, stats.archive.archive_bytes),
+        Direction::Decode => (stats.archive.archive_bytes, stats.total_file_bytes),
+    };
+    let ratio = if stats.total_file_bytes == 0 {
+        0.0
+    } else {
+        stats.archive.archive_bytes as f64 / stats.total_file_bytes as f64
+    };
+    let throughput = if elapsed_seconds == 0.0 {
+        0.0
+    } else {
+        mib / elapsed_seconds
+    };
+    eprintln!(
+        "{label}: input={input_bytes} output={output_bytes} ratio={ratio:.6} files={} directories={} file_bytes={} manifest_bytes={} auth_records={} seconds={elapsed_seconds:.6} MiB/s={throughput:.3}",
+        stats.file_count,
+        stats.directory_count,
+        stats.total_file_bytes,
+        stats.manifest_bytes,
+        stats.archive.data_records,
+    );
+}
+
+fn print_tree_inspection(stats: &TreeStats) {
+    println!("format=M7A0");
+    println!("tree_format=M7T0");
+    println!("archive_kind=tree");
+    println!("status=non-stable-preview");
+    println!("encrypted=true");
+    println!("authenticated=true");
+    println!("binding=false");
+    println!("stable=false");
+    println!("files={}", stats.file_count);
+    println!("directories={}", stats.directory_count);
+    println!("file_bytes={}", stats.total_file_bytes);
+    println!("manifest_bytes={}", stats.manifest_bytes);
+    println!("archive_bytes={}", stats.archive.archive_bytes);
+    println!("data_records={}", stats.archive.data_records);
+}
+
 fn run() -> Result<(), DynError> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -633,6 +758,58 @@ fn run() -> Result<(), DynError> {
                 )?,
             };
             print_authenticated_inspection(&stats);
+        }
+        "encode-tree-auth" => {
+            let password_env_name = parse_password_env_name(&mut args)?;
+            let options = parse_tree_encode_options(&mut args)?;
+            reject_unknown_options(&args)?;
+            let (source, output) = required_tree_paths(&args, "encode-tree-auth")?;
+            let password = password_from_env(&password_env_name)?;
+            let started = Instant::now();
+            let stats = encode_authenticated_tree(
+                Path::new(source),
+                Path::new(output),
+                password.as_slice(),
+                options,
+            )?;
+            print_tree_stats(
+                "encode-tree-auth",
+                &stats,
+                started.elapsed().as_secs_f64(),
+                Direction::Encode,
+            );
+        }
+        "decode-tree-auth" => {
+            let password_env_name = parse_password_env_name(&mut args)?;
+            let options = parse_tree_decode_options(&mut args)?;
+            reject_unknown_options(&args)?;
+            let (input, destination) = required_tree_paths(&args, "decode-tree-auth")?;
+            let password = password_from_env(&password_env_name)?;
+            let started = Instant::now();
+            let stats = decode_authenticated_tree(
+                Path::new(input),
+                Path::new(destination),
+                password.as_slice(),
+                options,
+            )?;
+            print_tree_stats(
+                "decode-tree-auth",
+                &stats,
+                started.elapsed().as_secs_f64(),
+                Direction::Decode,
+            );
+        }
+        "inspect-tree-auth" => {
+            let password_env_name = parse_password_env_name(&mut args)?;
+            let options = parse_tree_decode_options(&mut args)?;
+            reject_unknown_options(&args)?;
+            if args.len() != 1 || args[0].is_empty() || args[0] == "-" {
+                return Err("inspect-tree-auth requires exactly one archive path".into());
+            }
+            let password = password_from_env(&password_env_name)?;
+            let stats =
+                inspect_authenticated_tree(Path::new(&args[0]), password.as_slice(), options)?;
+            print_tree_inspection(&stats);
         }
         "benchmark" => {
             let threads = parse_threads(&mut args)?;
@@ -828,6 +1005,60 @@ mod tests {
         assert_eq!(options.max_data_records, 7);
         assert_eq!(options.max_kdf_log_n, 16);
         assert_eq!(decode_args, ["archive", "restored"]);
+    }
+
+    #[test]
+    fn tree_options_and_paths_are_parsed_before_io() {
+        let mut encode_args = vec![
+            "--threads".to_owned(),
+            "4".to_owned(),
+            "--kdf-log-n".to_owned(),
+            "14".to_owned(),
+            "--max-entries".to_owned(),
+            "123".to_owned(),
+            "--max-manifest-bytes".to_owned(),
+            "456".to_owned(),
+            "--max-path-bytes".to_owned(),
+            "789".to_owned(),
+            "--max-total-file-bytes".to_owned(),
+            "1024".to_owned(),
+            "source".to_owned(),
+            "archive".to_owned(),
+        ];
+        let options = parse_tree_encode_options(&mut encode_args).expect("tree options parse");
+        assert_eq!(options.authenticated.core.threads, 4);
+        assert_eq!(options.authenticated.kdf_log_n, 14);
+        assert_eq!(options.max_entries, 123);
+        assert_eq!(options.max_manifest_bytes, 456);
+        assert_eq!(options.max_path_bytes, 789);
+        assert_eq!(options.max_total_file_bytes, 1024);
+        assert_eq!(
+            required_tree_paths(&encode_args, "encode-tree-auth"),
+            Ok(("source", "archive"))
+        );
+
+        let mut decode_args = vec![
+            "--max-output-bytes".to_owned(),
+            "8192".to_owned(),
+            "--max-entries".to_owned(),
+            "15".to_owned(),
+            "archive".to_owned(),
+            "destination".to_owned(),
+        ];
+        let options = parse_tree_decode_options(&mut decode_args).expect("tree limits parse");
+        assert_eq!(options.authenticated.core.max_output_bytes, 8192);
+        assert_eq!(options.max_entries, 15);
+        assert_eq!(
+            required_tree_paths(&decode_args, "decode-tree-auth"),
+            Ok(("archive", "destination"))
+        );
+        assert!(
+            required_tree_paths(
+                &["-".to_owned(), "destination".to_owned()],
+                "decode-tree-auth"
+            )
+            .is_err()
+        );
     }
 
     #[test]
