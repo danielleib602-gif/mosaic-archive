@@ -101,9 +101,12 @@ Its Python ABI3 facade accepts regular-file paths and directory trees, but
 deliberately stays outside normal format dispatch. `M7T0` validates a bounded
 canonical manifest, per-file digests, and a private staging directory; it is
 not a stable magic or codec-ID commitment, permanent fixture, competitive
-result, independent audit, or release claim. This preview does not claim a
-kernel-level no-replace directory publication primitive on all platforms, so
-concurrent publishers need coordination. The binding zeroizes its Rust-owned
+result, independent audit, or release claim. Unix extraction requests an
+owner-only staging root. Linux and macOS use exclusive directory rename.
+Other platforms require coordination between concurrent publishers. A trusted
+parent and a stable source tree remain necessary. Unix device, inode and
+change-time checks cannot exclude inode reuse with matching timestamps.
+The binding zeroizes its Rust-owned
 password copy and releases the GIL, but it cannot erase caller-owned Python
 `str` or `bytes` objects. A missing or stale native backend must fail closed;
 no decoder may fall back to an unauthenticated format after seeing `M7A0`.

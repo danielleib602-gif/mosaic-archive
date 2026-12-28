@@ -38,9 +38,11 @@ transactional file publication. A private CPython 3.11+ ABI3 extension now
 exposes both single-file and first-pass directory-tree operations through
 explicit Python API and CLI preview commands; it still does not enter stable
 archive dispatch. `M7T0` is a bounded manifest and per-file-digest stream inside
-`M7A0`, not a frozen format or a new benchmark claim. Raw
-`M7R0` samples are committed in
-`.ecc/benchmarks/msc-v0.41-low-bit-zstd-native-core.json`.
+`M7A0`. In the [new Windows comparison](docs/MSC7_CORE_PREVIEW.md#adaptive-encoder-comparison),
+the authenticated public corpus v2 tree shrank from 707,712 to 432,256 bytes
+after improving reuse of duplicate and shifted files. All 13 folders restored
+across revisions. The separate synthetic four-channel test traded speed for
+space. These results compare two native preview builds.
 
 ## What the current tree does
 

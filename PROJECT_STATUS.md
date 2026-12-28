@@ -81,6 +81,15 @@
 
 ## Measured capability
 
+The [native preview comparison](docs/MSC7_CORE_PREVIEW.md#adaptive-encoder-comparison)
+from `62f6cff` to `f407cf6` reduced the authenticated v2 directory archive
+from 707,712 to 432,256 bytes (38.9%). The dedup folder shrank 66.3% and
+the other 12 folders retained their individual archive sizes. Both revisions
+restored each other's archives. The native preview still trails the 293,523-byte
+MSR2 result below by 138,733 bytes on this input. Compression-core throughput
+improved on several synthetic inputs, but the smaller four-channel result
+cost single-worker encode and decode speed. These are local diagnostics.
+
 The schema-v2 local Windows report in `benchmarks/v0.35.0/report.json` covers
 five full-corpus runs plus one verified run for each of 13 categories. The
 expanded corpus has 78 declared files and presents 1,719,961 bytes to the
@@ -293,9 +302,9 @@ coverage across every package module on Linux, where the cgroup-v2 and sealed-
 memfd paths execute. The last protected-main result is 84.79% against a required
 80%, with no package module omitted. A Windows-only coverage run is
 intentionally not the release gate because those Linux-kernel paths cannot
-execute there. The portable Rust workspace now executes 54 compression-core,
+execute there. The portable Rust workspace now executes 62 compression-core,
 authenticated-envelope, file/tree API, and laboratory-CLI tests plus 7 binding-
-supervisor tests; all 61 pass locally on Windows. The installed-extension suite
+supervisor tests. All 69 pass locally on Windows. The installed-extension suite
 separately exercises the PyO3 ABI, including tree round trips. Linux retains its
 additional opt-in real-cgroup paths. The configured macOS native-core job and hosted Linux CI
 remain authoritative for those platforms.

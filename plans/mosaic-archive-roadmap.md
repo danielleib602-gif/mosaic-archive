@@ -361,6 +361,31 @@ private corpus.
 
 Rollback: experimental profiles stay opt-in and outside the stable baseline.
 
+## Native preview sprints toward 1.0
+
+The [Windows baseline and reproduction commands](../docs/MSC7_CORE_PREVIEW.md#adaptive-encoder-comparison)
+cover both archive bytes and raw codec speed. MSC6 remains the default during
+these sprints. Keep release qualification and independent review separate
+from development measurements.
+
+1. **Delivered in the preview.** Authenticated directory round trips,
+   bounded Unix traversal, exclusive publication on Linux and macOS,
+   large-file alignment, shifted-copy reuse and adaptive delta trials.
+   The full public tree now takes 432,256 bytes. Both revisions restore it.
+2. **Close the size gap.** Account for the remaining 138,733 bytes above
+   experimental MSR2 on v2 by separating metadata, duplicated content,
+   incompressible payloads and padding. Evaluate bounded reuse across record
+   boundaries. Publish full-tree and per-folder bytes, plus cases with no
+   duplicates and with edits beyond the 8 MiB history. Preserve old decoders.
+3. **Recover speed.** Profile delta transform and zstd costs on the four-channel
+   walk and real numeric data. Compare to 123.4 MiB/s encode and 324.5 MiB/s
+   decode locally, checking both worker tiers and peak memory. Keep exact
+   restoration and report the cost of any size tradeoff.
+4. **Qualify a candidate.** Finish the runner and six approved workloads above.
+   Freeze the grammar and add permanent cross-language fixtures only after
+   review. Run the 48 contract cases and bind the evidence to the exact
+   candidate before changing the default or publishing a stable tag.
+
 ## Plan mutation protocol
 
 New codec ideas enter as D-track experiments; they do not block B or C. Split a

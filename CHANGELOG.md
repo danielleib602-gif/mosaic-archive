@@ -6,6 +6,15 @@ is preserved.
 
 ## [Unreleased]
 
+### Native compression
+
+- Align large directory files to reuse exact copies and copies with short
+  added headers, while keeping existing preview decoders compatible. Detect
+  predictable four-byte deltas in high-entropy data and compare encoded sizes.
+- Speed up Gear scanning and reuse duplicate buffers. Bound Unix tree
+  descriptors, request private staging and use exclusive directory publication
+  on Linux and macOS. Update the audited Rust dependency lock.
+
 ### Added
 
 - Added the non-stable `M7T0` tree stream inside the authenticated `M7A0`

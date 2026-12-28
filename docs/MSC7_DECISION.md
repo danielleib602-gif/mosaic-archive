@@ -42,7 +42,7 @@ scope, not a promise that every candidate ships.
 
 ## Current implementation checkpoint
 
-The native laboratory now contains two explicit pre-format identifiers. `M7R0`
+The native laboratory now contains three preview identifiers. `M7R0`
 is the working deterministic compression-core envelope. `M7A0` wraps that exact
 stream in bounded scrypt and ChaCha20-Poly1305 records and a mandatory
 authenticated transcript footer. The non-stable `M7T0` inner grammar now adds

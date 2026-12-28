@@ -86,18 +86,31 @@ Defaults cap the tree at 100,000 entries, a 64 MiB manifest, 4,096 bytes per
 relative path, and 8 GiB total file content; decoders can set lower or higher
 caller-owned ceilings.
 
+For files of at least 64 KiB the encoder starts fresh Gear chunks at the
+file's start and end. Digests stay outside those spans. The first chunk can
+also split off up to 4 KiB of inserted data if the rest exactly matches an
+earlier chunk of at least 16 KiB among the 32 most recent records within
+the 8 MiB reference window. Exact whole chunks take priority. These hints
+affect encoder boundaries only. They can add descriptors on unrelated files.
+
 Encoding captures a metadata/identity manifest, streams each file once while
 hashing it, and repeats the topology and identity scan before publishing the
 archive through a same-directory temporary file. The archive cannot be inside
 its source tree or alias a source file. Symbolic links and special files are
-rejected. Extraction validates bounds and paths before creating entries, writes
+rejected. On Unix traversal closes each directory iterator before advancing
+and compares device, inode and change time without retaining one open handle
+per entry. Inode reuse with coincident timestamps can evade such observations.
+Use a quiescent source or a filesystem snapshot. Windows retains identity
+handles and may still encounter per-process limits on large trees.
+
+Extraction validates bounds and paths before creating entries, writes
 only into a private sibling staging directory, and renames that directory into
 a destination that must be new only after every file digest, M7A0 record,
 transcript footer, and physical EOF are verified. It never merges into or
-intentionally replaces a pre-existing destination. Concurrent actors with
-write access to the destination parent must serialize competing publishers;
-the preview does not claim a kernel-level no-replace directory primitive on
-every supported platform.
+intentionally replaces a pre-existing destination. Unix stages request mode
+`0700` from creation. Linux and macOS use exclusive rename and fail closed
+if the filesystem lacks support. Use a trusted parent and serialize competing
+publishers on other platforms.
 
 The typed Python API exposes `encode_native_preview_tree`,
 `inspect_native_preview_tree`, and `decode_native_preview_tree`. The explicit
@@ -233,7 +246,7 @@ writer even though the function returns an error: authenticated inner segments
 can reach that writer before the outer footer and physical EOF are verified.
 Direct users must write to a discardable or same-directory temporary
 destination and publish it only after a successful return. The public Rust
-file functions, Python preview facade, and both CLIs supply that publication
+file and tree functions, Python preview facade, and both CLIs supply that publication
 boundary.
 
 ## Deliberate gaps
